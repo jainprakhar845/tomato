@@ -1,0 +1,466 @@
+package orders
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jainprakhar845/tomato/internal/platform/clock"
+	"github.com/jainprakhar845/tomato/internal/types"
+)
+
+// ErrIllegalTransition is returned when a status change is not in the
+// transition table or is attempted by the wrong actor/path.
+var ErrIllegalTransition = errors.New("illegal order status transition")
+
+// Order creation errors.
+var (
+	ErrRestaurantNotFound   = errors.New("restaurant not found")
+	ErrCustomerNotFound     = errors.New("customer not found")
+	ErrIdempotencyKeyReused = errors.New("idempotency key reused with a different request body")
+	ErrCrossCityOrder       = errors.New("customer city does not match restaurant city")
+	ErrValidation           = errors.New("invalid order input")
+)
+
+const (
+	defaultPaymentTimeout = 15 * time.Minute
+	maxOrderAmount        = 9999999999.99 // Postgres NUMERIC(12,2) limit
+	maxOrderCents         = 999999999999  // maxOrderAmount in integer cents
+)
+
+// ActorKind identifies who performs a transition (docs/PLAN.md §4.1).
+// Ownership ("customer (owner)", "restaurant (owner)") and the payment and
+// assignment guards are checked transactionally by the service; the table
+// records the role allowed to trigger each path.
+type ActorKind string
+
+// Actors from the transition table in docs/PLAN.md §4.1.
+const (
+	ActorCustomer   ActorKind = "customer"
+	ActorRestaurant ActorKind = "restaurant"
+	ActorRider      ActorKind = "rider"
+	ActorAdmin      ActorKind = "admin"
+	ActorSystem     ActorKind = "system"
+)
+
+// Trigger names the specific path in docs/PLAN.md §4.1. It is needed because
+// the same (from, to, actor) can be reached by more than one system path, each
+// with its own cancel reason.
+type Trigger string
+
+// Transition triggers from docs/PLAN.md §4.1.
+const (
+	TriggerPaymentSucceeded Trigger = "payment.succeeded"
+	TriggerPaymentFailed    Trigger = "payment.failed"
+	TriggerUnpaidExpiry     Trigger = "unpaid_expiry"
+	TriggerCustomerCancel   Trigger = "customer_cancel"
+	TriggerAdminCancel      Trigger = "admin_cancel"
+	TriggerRestaurantReady  Trigger = "restaurant_ready"
+	TriggerRiderPickup      Trigger = "rider_pickup"
+	TriggerRiderDeliver     Trigger = "rider_deliver"
+)
+
+// Transition is one row of the order state-machine table in
+// docs/PLAN.md §4.1. CancelReason is empty for every transition except those
+// into CANCELLED.
+type Transition struct {
+	From         types.OrderStatus
+	To           types.OrderStatus
+	Actor        ActorKind
+	Trigger      Trigger
+	CancelReason types.CancelReason
+}
+
+// transitionTable is the single source of truth for legal order status
+// changes (§4.1). DELIVERED and CANCELLED have no outgoing rows.
+var transitionTable = []Transition{
+	// From PLACED.
+	{
+		From:    types.StatusPlaced,
+		To:      types.StatusAccepted,
+		Actor:   ActorSystem,
+		Trigger: TriggerPaymentSucceeded,
+	},
+	{
+		From:         types.StatusPlaced,
+		To:           types.StatusCancelled,
+		Actor:        ActorCustomer,
+		Trigger:      TriggerCustomerCancel,
+		CancelReason: types.CancelCustomerRequest,
+	},
+	{
+		From:         types.StatusPlaced,
+		To:           types.StatusCancelled,
+		Actor:        ActorSystem,
+		Trigger:      TriggerPaymentFailed,
+		CancelReason: types.CancelPaymentFailed,
+	},
+	{
+		From:         types.StatusPlaced,
+		To:           types.StatusCancelled,
+		Actor:        ActorSystem,
+		Trigger:      TriggerUnpaidExpiry,
+		CancelReason: types.CancelPaymentTimeout,
+	},
+
+	// From ACCEPTED.
+	{
+		From:    types.StatusAccepted,
+		To:      types.StatusReady,
+		Actor:   ActorRestaurant,
+		Trigger: TriggerRestaurantReady,
+	},
+	{
+		From:         types.StatusAccepted,
+		To:           types.StatusCancelled,
+		Actor:        ActorCustomer,
+		Trigger:      TriggerCustomerCancel,
+		CancelReason: types.CancelCustomerRequest,
+	},
+	{
+		From:         types.StatusAccepted,
+		To:           types.StatusCancelled,
+		Actor:        ActorAdmin,
+		Trigger:      TriggerAdminCancel,
+		CancelReason: types.CancelAdminRequest,
+	},
+
+	// From READY.
+	{
+		From:    types.StatusReady,
+		To:      types.StatusPickedUp,
+		Actor:   ActorRider,
+		Trigger: TriggerRiderPickup,
+	},
+	{
+		From:         types.StatusReady,
+		To:           types.StatusCancelled,
+		Actor:        ActorCustomer,
+		Trigger:      TriggerCustomerCancel,
+		CancelReason: types.CancelCustomerRequest,
+	},
+	{
+		From:         types.StatusReady,
+		To:           types.StatusCancelled,
+		Actor:        ActorAdmin,
+		Trigger:      TriggerAdminCancel,
+		CancelReason: types.CancelAdminRequest,
+	},
+
+	// From PICKED_UP.
+	{
+		From:    types.StatusPickedUp,
+		To:      types.StatusDelivered,
+		Actor:   ActorRider,
+		Trigger: TriggerRiderDeliver,
+	},
+	{
+		From:         types.StatusPickedUp,
+		To:           types.StatusCancelled,
+		Actor:        ActorCustomer,
+		Trigger:      TriggerCustomerCancel,
+		CancelReason: types.CancelCustomerRequest,
+	},
+	{
+		From:         types.StatusPickedUp,
+		To:           types.StatusCancelled,
+		Actor:        ActorAdmin,
+		Trigger:      TriggerAdminCancel,
+		CancelReason: types.CancelAdminRequest,
+	},
+}
+
+// Service owns the order state machine and order workflows. T05 defines the
+// transition table; T06 adds idempotent order creation; T07-T08 add reads and
+// status transitions.
+type Service struct {
+	store          *Store
+	paymentTimeout time.Duration
+	clock          clock.Clock
+}
+
+// NewService returns a Service backed by store.
+func NewService(store *Store) *Service {
+	return &Service{
+		store:          store,
+		paymentTimeout: defaultPaymentTimeout,
+		clock:          clock.System{},
+	}
+}
+
+// WithPaymentTimeout configures the payment deadline window for newly created
+// orders. Non-positive durations are ignored.
+func (s *Service) WithPaymentTimeout(d time.Duration) *Service {
+	if d > 0 {
+		s.paymentTimeout = d
+	}
+	return s
+}
+
+// WithClock configures the clock used when computing payment_due_at. A nil
+// clock keeps the current clock.
+func (s *Service) WithClock(clk clock.Clock) *Service {
+	if clk != nil {
+		s.clock = clk
+	}
+	return s
+}
+
+// CreateOrderItem is one line item of a create-order request.
+type CreateOrderItem struct {
+	ItemID *string
+	Name   *string
+	Qty    int
+	Price  float64
+}
+
+// CreateOrderInput is the service-layer input for creating an order.
+// DeliveryLat and DeliveryLng must already be normalized from the request body.
+type CreateOrderInput struct {
+	CustomerID     string
+	CustomerCityID string
+	IdempotencyKey string
+	RestaurantID   string
+	DeliveryLat    float64
+	DeliveryLng    float64
+	Items          []CreateOrderItem
+	Total          *float64
+}
+
+// CreateOrderResult holds the created or replayed order. Created is true only
+// on the first creation for (CustomerID, IdempotencyKey).
+type CreateOrderResult struct {
+	Order   types.Order
+	Created bool
+}
+
+// CreateOrder validates input, computes the canonical request hash and total,
+// and creates the order idempotently.
+//
+// AMBIGUITY: A11 (flexible request body and client-supplied total; see
+// docs/ambiguous-not-focused.md).
+func (s *Service) CreateOrder(ctx context.Context, input CreateOrderInput) (CreateOrderResult, error) {
+	input.IdempotencyKey = strings.TrimSpace(input.IdempotencyKey)
+	if err := validateCreateOrderInput(input); err != nil {
+		return CreateOrderResult{}, err
+	}
+
+	normalizedItems := roundOrderItems(input.Items)
+	total, err := computeOrderTotal(normalizedItems, input.Total)
+	if err != nil {
+		return CreateOrderResult{}, err
+	}
+
+	requestHash, err := hashCreateOrder(input)
+	if err != nil {
+		return CreateOrderResult{}, fmt.Errorf("orders: hash create request: %w", err)
+	}
+
+	timeout := s.paymentTimeout
+	if timeout <= 0 {
+		timeout = defaultPaymentTimeout
+	}
+	clk := s.clock
+	if clk == nil {
+		clk = clock.System{}
+	}
+	paymentDueAt := clk.Now().UTC().Add(timeout)
+
+	order, created, err := s.store.CreateOrder(ctx, CreateOrderParams{
+		CustomerID:     input.CustomerID,
+		CustomerCityID: input.CustomerCityID,
+		RestaurantID:   input.RestaurantID,
+		IdempotencyKey: input.IdempotencyKey,
+		RequestHash:    requestHash,
+		Total:          total,
+		DeliveryLat:    input.DeliveryLat,
+		DeliveryLng:    input.DeliveryLng,
+		PaymentDueAt:   paymentDueAt,
+		Items:          normalizedItems,
+	})
+	if err != nil {
+		return CreateOrderResult{}, err
+	}
+	return CreateOrderResult{Order: order, Created: created}, nil
+}
+
+func validateCreateOrderInput(input CreateOrderInput) error {
+	if strings.TrimSpace(input.CustomerID) == "" {
+		return fmt.Errorf("%w: customer_id is required", ErrValidation)
+	}
+	if strings.TrimSpace(input.CustomerCityID) == "" {
+		return fmt.Errorf("%w: customer city is required", ErrValidation)
+	}
+	if input.IdempotencyKey == "" {
+		return fmt.Errorf("%w: Idempotency-Key header is required", ErrValidation)
+	}
+	if strings.TrimSpace(input.RestaurantID) == "" {
+		return fmt.Errorf("%w: restaurant_id is required", ErrValidation)
+	}
+	if math.IsNaN(input.DeliveryLat) || math.IsInf(input.DeliveryLat, 0) || input.DeliveryLat < -90 || input.DeliveryLat > 90 {
+		return fmt.Errorf("%w: lat must be between -90 and 90", ErrValidation)
+	}
+	if math.IsNaN(input.DeliveryLng) || math.IsInf(input.DeliveryLng, 0) || input.DeliveryLng < -180 || input.DeliveryLng > 180 {
+		return fmt.Errorf("%w: lng must be between -180 and 180", ErrValidation)
+	}
+	for i, item := range input.Items {
+		if item.Qty <= 0 {
+			return fmt.Errorf("%w: items[%d].qty must be greater than 0", ErrValidation, i)
+		}
+		if math.IsNaN(item.Price) || math.IsInf(item.Price, 0) || item.Price < 0 || item.Price > maxOrderAmount {
+			return fmt.Errorf("%w: items[%d].price must be a finite non-negative amount", ErrValidation, i)
+		}
+	}
+	if input.Total != nil {
+		t := *input.Total
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > maxOrderAmount {
+			return fmt.Errorf("%w: total must be a finite non-negative amount", ErrValidation)
+		}
+	}
+	return nil
+}
+
+// roundOrderItems returns a copy of items with each unit price rounded to
+// cents so stored order_items.unit_price (NUMERIC(12,2)) matches the exact
+// unit price used by computeOrderTotal.
+func roundOrderItems(items []CreateOrderItem) []CreateOrderItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]CreateOrderItem, len(items))
+	for i, item := range items {
+		item.Price = roundCents(item.Price)
+		out[i] = item
+	}
+	return out
+}
+
+// computeOrderTotal returns the client-supplied total if provided, otherwise
+// sum(qty * rounded unit price) across items in integer cents, or 0 if there
+// are no items. Rounding per item keeps total consistent with stored
+// order_items.unit_price (NUMERIC(12,2)).
+//
+// AMBIGUITY: A11 (total may be supplied by client; see docs/ambiguous-not-focused.md).
+func computeOrderTotal(items []CreateOrderItem, explicit *float64) (float64, error) {
+	if explicit != nil {
+		return roundCents(*explicit), nil
+	}
+	var totalCents int64
+	for _, item := range items {
+		priceCents := int64(math.Round(item.Price * 100))
+		if priceCents > maxOrderCents {
+			return 0, fmt.Errorf("%w: computed total exceeds maximum allowed amount", ErrValidation)
+		}
+		if priceCents > 0 && int64(item.Qty) > (maxOrderCents-totalCents)/priceCents {
+			return 0, fmt.Errorf("%w: computed total exceeds maximum allowed amount", ErrValidation)
+		}
+		totalCents += int64(item.Qty) * priceCents
+	}
+	return float64(totalCents) / 100, nil
+}
+
+func roundCents(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+type canonicalOrderItem struct {
+	ItemID *string `json:"item_id,omitempty"`
+	Name   *string `json:"name,omitempty"`
+	Qty    int     `json:"qty"`
+	Price  string  `json:"price"`
+}
+
+type canonicalCreateOrder struct {
+	RestaurantID string               `json:"restaurant_id"`
+	DeliveryLat  string               `json:"delivery_lat"`
+	DeliveryLng  string               `json:"delivery_lng"`
+	Items        []canonicalOrderItem `json:"items"`
+	Total        *string              `json:"total,omitempty"`
+}
+
+// hashCreateOrder hashes the normalized create-order input so equivalent
+// representations (flat vs nested coordinates, reordered JSON keys, 10.5 vs
+// 10.50) produce the same digest.
+func hashCreateOrder(input CreateOrderInput) (string, error) {
+	items := make([]canonicalOrderItem, len(input.Items))
+	for i, item := range input.Items {
+		items[i] = canonicalOrderItem{
+			ItemID: item.ItemID,
+			Name:   item.Name,
+			Qty:    item.Qty,
+			Price:  formatCanonicalFloat(item.Price),
+		}
+	}
+	var total *string
+	if input.Total != nil {
+		s := formatCanonicalFloat(*input.Total)
+		total = &s
+	}
+	payload, err := json.Marshal(canonicalCreateOrder{
+		RestaurantID: strings.ToLower(strings.TrimSpace(input.RestaurantID)),
+		DeliveryLat:  formatCanonicalFloat(input.DeliveryLat),
+		DeliveryLng:  formatCanonicalFloat(input.DeliveryLng),
+		Items:        items,
+		Total:        total,
+	})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func formatCanonicalFloat(v float64) string {
+	// Normalize -0 to 0 so both hash identically.
+	if v == 0 {
+		v = 0
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+// TransitionsFrom returns the legal transitions leaving status. The returned
+// slice is a copy and may be modified by the caller.
+func TransitionsFrom(status types.OrderStatus) []Transition {
+	var out []Transition
+	for _, t := range transitionTable {
+		if t.From == status {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// IsTerminal reports whether status has no outgoing transitions
+// (DELIVERED and CANCELLED).
+func IsTerminal(status types.OrderStatus) bool {
+	return len(TransitionsFrom(status)) == 0
+}
+
+// IsLegalTransition reports whether at least one row of the table moves from
+// from to to. Actor and trigger authorization is checked with FindTransition.
+func IsLegalTransition(from, to types.OrderStatus) bool {
+	for _, t := range transitionTable {
+		if t.From == from && t.To == to {
+			return true
+		}
+	}
+	return false
+}
+
+// FindTransition looks up the exact (from, to, actor, trigger) row and returns
+// it. ok is false when the combination is not in the transition table.
+func FindTransition(from, to types.OrderStatus, actor ActorKind, trigger Trigger) (Transition, bool) {
+	for _, t := range transitionTable {
+		if t.From == from && t.To == to && t.Actor == actor && t.Trigger == trigger {
+			return t, true
+		}
+	}
+	return Transition{}, false
+}

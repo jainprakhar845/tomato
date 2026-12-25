@@ -1,0 +1,37 @@
+# Credentials and ports come from the environment when it sets them (the
+# Makefile exports its defaults), otherwise the fallbacks below apply. The
+# Makefile derives DATABASE_URL, REDIS_ADDR and the TOMATO_TEST_* variables
+# from the same values, so the containers and the application on the host
+# always agree.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tomato}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tomato}
+      POSTGRES_DB: ${POSTGRES_DB:-tomato}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - tomato_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - tomato_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  tomato_postgres_data:
+  tomato_redis_data:
