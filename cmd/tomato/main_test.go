@@ -245,6 +245,51 @@ func TestRun_HelpExitsZero(t *testing.T) {
 	}
 }
 
+func TestRun_EvalRoutesGatedByEnvFlag(t *testing.T) {
+	testutil.Redis(t)
+	t.Setenv("DATABASE_URL", scopedTestDSN(t))
+	t.Setenv("JWT_SECRET", "test-secret")
+	t.Setenv("REDIS_ADDR", os.Getenv("TOMATO_TEST_REDIS_ADDR"))
+
+	t.Run("disabled returns 404", func(t *testing.T) {
+		t.Setenv("EVAL_ENABLED", "false")
+		t.Setenv("HTTP_ADDR", freeHTTPAddr(t))
+		var stdout bytes.Buffer
+		baseURL, stop := startTestServer(t, &stdout)
+		defer func() { _ = stop() }()
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		for _, path := range []string{"/api/eval/actors", "/api/eval/admin"} {
+			resp, err := client.Post(baseURL+path, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatalf("POST %s: %v", path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("POST %s status = %d, want 404 when EVAL_ENABLED=false", path, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("enabled mounts eval admin", func(t *testing.T) {
+		t.Setenv("EVAL_ENABLED", "true")
+		t.Setenv("HTTP_ADDR", freeHTTPAddr(t))
+		var stdout bytes.Buffer
+		baseURL, stop := startTestServer(t, &stdout)
+		defer func() { _ = stop() }()
+
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Post(baseURL+"/api/eval/admin", "application/json", nil)
+		if err != nil {
+			t.Fatalf("POST /api/eval/admin: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /api/eval/admin status = %d, want 200 when EVAL_ENABLED=true", resp.StatusCode)
+		}
+	})
+}
+
 // scopedTestDSN returns the test DSN pointed at a schema created for this
 // test, so the migrations a start applies never touch another test's tables
 // or the development schema. The schema is dropped when the test finishes.

@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -20,8 +22,19 @@ const (
 	codeInternalError       = "INTERNAL_ERROR"
 )
 
+// DispatchEnqueuer publishes READY-order wake-up jobs after the database
+// transaction commits. Handlers only enqueue; dispatch runs in the worker.
+type DispatchEnqueuer interface {
+	EnqueueReady(ctx context.Context, orderID, cityID string) error
+}
+
 type ordersHandler struct {
-	svc *orders.Service
+	svc      *orders.Service
+	enqueuer DispatchEnqueuer
+}
+
+type updateStatusRequest struct {
+	Status string `json:"status"`
 }
 
 type coordDTO struct {
@@ -58,6 +71,7 @@ type orderResponse struct {
 	IdempotencyKey string     `json:"idempotency_key"`
 	Status         string     `json:"status"`
 	Total          float64    `json:"total"`
+	RiderID        *string    `json:"rider_id,omitempty"`
 	DeliveryLat    float64    `json:"delivery_lat"`
 	DeliveryLng    float64    `json:"delivery_lng"`
 	PaymentDueAt   time.Time  `json:"payment_due_at"`
@@ -80,6 +94,7 @@ func toOrderResponse(o types.Order) orderResponse {
 		IdempotencyKey: o.IdempotencyKey,
 		Status:         string(o.Status),
 		Total:          o.Total,
+		RiderID:        o.AssignedRiderID,
 		DeliveryLat:    o.DeliveryLat,
 		DeliveryLng:    o.DeliveryLng,
 		PaymentDueAt:   o.PaymentDueAt,
@@ -161,6 +176,138 @@ func (h *ordersHandler) create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, toOrderResponse(result.Order))
 }
 
+func (h *ordersHandler) get(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "bearer token required")
+		return
+	}
+	if !isValidUUID(principal.ID) {
+		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "invalid bearer token subject")
+		return
+	}
+
+	actor, ok := actorKindFromRole(principal.Role)
+	if !ok {
+		writeError(w, http.StatusForbidden, CodeForbidden, "role not allowed")
+		return
+	}
+
+	orderID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(orderID) {
+		writeError(w, http.StatusBadRequest, CodeValidationError, "order id must be a valid UUID")
+		return
+	}
+
+	order, err := h.svc.GetOrder(r.Context(), orderID, actor, principal.ID)
+	if err != nil {
+		writeOrderError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toOrderResponse(order))
+}
+
+func (h *ordersHandler) updateStatus(w http.ResponseWriter, r *http.Request) {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "bearer token required")
+		return
+	}
+	if !isValidUUID(principal.ID) {
+		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "invalid bearer token subject")
+		return
+	}
+
+	actor, ok := actorKindFromRole(principal.Role)
+	if !ok {
+		writeError(w, http.StatusForbidden, CodeForbidden, "role not allowed")
+		return
+	}
+
+	orderID := strings.TrimSpace(r.PathValue("id"))
+	if !isValidUUID(orderID) {
+		writeError(w, http.StatusBadRequest, CodeValidationError, "order id must be a valid UUID")
+		return
+	}
+
+	var req updateStatusRequest
+	if err := decodeJSONObject(w, r, maxCreateOrderBodyBytes, &req); err != nil {
+		writeError(w, http.StatusBadRequest, CodeValidationError, err.Error())
+		return
+	}
+
+	target, err := parseTargetStatus(req.Status)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, CodeValidationError, err.Error())
+		return
+	}
+
+	switch target {
+	case types.StatusReady:
+		if actor != orders.ActorRestaurant {
+			writeError(w, http.StatusForbidden, CodeForbidden, "only the restaurant can mark an order READY")
+			return
+		}
+		order, err := h.svc.MarkReady(r.Context(), orderID, actor, principal.ID)
+		if err != nil {
+			writeOrderError(w, err)
+			return
+		}
+		// The READY transition and dispatch_state row are already committed.
+		// XADD is only a wake-up; if it fails, log it and return 200 because
+		// the reconciler (T26) re-enqueues READY orders from dispatch_state.
+		if h.enqueuer == nil {
+			log.Printf("orders: dispatch enqueuer not configured for ready order %s", order.ID)
+		} else if err := h.enqueuer.EnqueueReady(r.Context(), order.ID, order.CityID); err != nil {
+			log.Printf("orders: enqueue dispatch ready for order %s: %v", order.ID, err)
+		}
+		writeJSON(w, http.StatusOK, toOrderResponse(order))
+	default:
+		// T14 adds rider PICKED_UP/DELIVERED; T16 adds customer/admin CANCELLED.
+		writeError(w, http.StatusConflict, CodeIllegalTransition, "transition to "+string(target)+" is not allowed")
+	}
+}
+
+// parseTargetStatus validates the status string from POST /api/orders/:id/status.
+// "CANCEL" is accepted as an alias for "CANCELLED" (docs/PLAN.md §7 #2).
+func parseTargetStatus(raw string) (types.OrderStatus, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("status is required")
+	}
+	if s == "CANCEL" {
+		return types.StatusCancelled, nil
+	}
+	switch types.OrderStatus(s) {
+	case types.StatusPlaced,
+		types.StatusAccepted,
+		types.StatusReady,
+		types.StatusPickedUp,
+		types.StatusDelivered,
+		types.StatusCancelled:
+		return types.OrderStatus(s), nil
+	default:
+		return "", errors.New("unknown status: " + s)
+	}
+}
+
+// actorKindFromRole explicitly maps JWT roles to order ActorKind values so
+// unknown roles fail closed and can never fall through to an allowed actor.
+func actorKindFromRole(role auth.Role) (orders.ActorKind, bool) {
+	switch role {
+	case auth.RoleCustomer:
+		return orders.ActorCustomer, true
+	case auth.RoleRestaurant:
+		return orders.ActorRestaurant, true
+	case auth.RoleRider:
+		return orders.ActorRider, true
+	case auth.RoleAdmin:
+		return orders.ActorAdmin, true
+	default:
+		return "", false
+	}
+}
+
 func writeOrderError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, orders.ErrValidation):
@@ -169,8 +316,14 @@ func writeOrderError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "unknown customer")
 	case errors.Is(err, orders.ErrCrossCityOrder):
 		writeError(w, http.StatusForbidden, CodeForbidden, "cannot place order for a restaurant in another city")
+	case errors.Is(err, orders.ErrForbidden):
+		writeError(w, http.StatusForbidden, CodeForbidden, "not authorized to access this order")
 	case errors.Is(err, orders.ErrRestaurantNotFound):
 		writeError(w, http.StatusNotFound, CodeNotFound, "restaurant not found")
+	case errors.Is(err, orders.ErrOrderNotFound):
+		writeError(w, http.StatusNotFound, CodeNotFound, "order not found")
+	case errors.Is(err, orders.ErrIllegalTransition):
+		writeError(w, http.StatusConflict, CodeIllegalTransition, err.Error())
 	case errors.Is(err, orders.ErrIdempotencyKeyReused):
 		writeError(w, http.StatusConflict, CodeIdempotencyKeyReused, "idempotency key reused with a different request body")
 	default:

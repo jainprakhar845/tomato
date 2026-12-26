@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,11 +21,15 @@ import (
 	migrations "github.com/jainprakhar845/tomato/db/migrations"
 	"github.com/jainprakhar845/tomato/internal/auth"
 	"github.com/jainprakhar845/tomato/internal/config"
+	"github.com/jainprakhar845/tomato/internal/dispatch"
+	"github.com/jainprakhar845/tomato/internal/eval"
 	"github.com/jainprakhar845/tomato/internal/httpapi"
 	"github.com/jainprakhar845/tomato/internal/orders"
+	"github.com/jainprakhar845/tomato/internal/payments"
 	"github.com/jainprakhar845/tomato/internal/platform/clock"
 	"github.com/jainprakhar845/tomato/internal/platform/postgres"
 	"github.com/jainprakhar845/tomato/internal/platform/redis"
+	"github.com/jainprakhar845/tomato/internal/riders"
 )
 
 const (
@@ -84,11 +89,25 @@ func serve(ctx context.Context, stdout io.Writer) error {
 	defer pool.Close()
 
 	clk := clock.System{}
-	router := httpapi.NewRouter(auth.NewService(cfg.JWTSecret, clk))
-	orderSvc := orders.NewService(orders.NewStore(pool)).
+	authn := auth.NewService(cfg.JWTSecret, clk)
+	router := httpapi.NewRouter(authn)
+	orderStore := orders.NewStore(pool)
+	orderSvc := orders.NewService(orderStore).
 		WithPaymentTimeout(cfg.PaymentTimeout).
 		WithClock(clk)
-	router.RegisterOrders(orderSvc)
+	router.RegisterOrders(orderSvc, redis.NewDispatchEnqueuer(client))
+	paymentSvc := payments.NewService(payments.NewStore(pool, orderStore), cfg.WebhookSecret).
+		WithTolerance(cfg.WebhookTolerance).
+		WithClock(clk)
+	router.RegisterPayments(paymentSvc)
+	riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
+	riderSvc := riders.NewService(riders.NewStore(pool), riderLocations).
+		WithClock(clk)
+	router.RegisterRiders(riderSvc)
+	if cfg.EvalEnabled {
+		evalSvc := eval.NewService(eval.NewStore(pool), authn, riderLocations).WithClock(clk)
+		router.RegisterEval(evalSvc)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -107,6 +126,21 @@ func serve(ctx context.Context, stdout io.Writer) error {
 			err = nil
 		}
 		serveErr <- err
+	}()
+
+	// OUT-OF-BRIEF: A1 (no-op outbox delivery sweep; see docs/ambiguous-not-focused.md).
+	sweepCtx, cancelSweeps := context.WithCancel(ctx)
+	var sweepWG sync.WaitGroup
+	outboxSweeper := dispatch.NewOutboxSweeper(pool, dispatch.NoopSender{}).
+		WithInterval(5 * cfg.SweepInterval)
+	sweepWG.Add(1)
+	go func() {
+		defer sweepWG.Done()
+		outboxSweeper.Run(sweepCtx)
+	}()
+	defer func() {
+		cancelSweeps()
+		sweepWG.Wait()
 	}()
 
 	// The dispatch worker (T13) starts here in a later task.

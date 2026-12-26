@@ -20,6 +20,9 @@ import (
 // transition table or is attempted by the wrong actor/path.
 var ErrIllegalTransition = errors.New("illegal order status transition")
 
+// ErrForbidden is returned when a caller is not authorized to access an order.
+var ErrForbidden = errors.New("forbidden order access")
+
 // Order creation errors.
 var (
 	ErrRestaurantNotFound   = errors.New("restaurant not found")
@@ -177,21 +180,116 @@ var transitionTable = []Transition{
 	},
 }
 
+// orderStore is the persistence contract used by Service. *Store satisfies it.
+type orderStore interface {
+	CreateOrder(ctx context.Context, params CreateOrderParams) (types.Order, bool, error)
+	GetByID(ctx context.Context, id string) (types.Order, error)
+	TransitionStatus(ctx context.Context, params TransitionParams) (types.Order, error)
+	MarkReady(ctx context.Context, orderID, restaurantID string) (types.Order, error)
+}
+
 // Service owns the order state machine and order workflows. T05 defines the
-// transition table; T06 adds idempotent order creation; T07-T08 add reads and
-// status transitions.
+// transition table; T06 adds idempotent order creation; T07 adds order reads
+// with authorization and conditional-update transitions.
 type Service struct {
-	store          *Store
+	store          orderStore
 	paymentTimeout time.Duration
 	clock          clock.Clock
 }
 
 // NewService returns a Service backed by store.
 func NewService(store *Store) *Service {
+	return newServiceWithStore(store)
+}
+
+func newServiceWithStore(store orderStore) *Service {
 	return &Service{
 		store:          store,
 		paymentTimeout: defaultPaymentTimeout,
 		clock:          clock.System{},
+	}
+}
+
+// TransitionInput identifies a requested state-machine transition.
+type TransitionInput struct {
+	OrderID string
+	From    types.OrderStatus
+	To      types.OrderStatus
+	Actor   ActorKind
+	Trigger Trigger
+}
+
+// Transition validates (From, To, Actor, Trigger) against the transition table
+// and then executes a conditional status update in Postgres. Invalid tuples
+// fail with ErrIllegalTransition before the store is called.
+//
+// Higher-level workflows (T08 READY + dispatch_state, T11 payment webhook,
+// T14 rider fence, T16 cancel + revocations/outbox) layer ownership and
+// transactional side effects on top of Store.TransitionStatusTx.
+func (s *Service) Transition(ctx context.Context, input TransitionInput) (types.Order, error) {
+	tr, ok := FindTransition(input.From, input.To, input.Actor, input.Trigger)
+	if !ok {
+		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, input.From, input.To, input.Actor, input.Trigger)
+	}
+	return s.store.TransitionStatus(ctx, TransitionParams{
+		OrderID:      input.OrderID,
+		From:         tr.From,
+		To:           tr.To,
+		CancelReason: tr.CancelReason,
+	})
+}
+
+// MarkReady lets the owning restaurant transition an ACCEPTED order to READY
+// and atomically upsert dispatch_state (docs/PLAN.md §8.2).
+//
+// Role, ownership, and transition-table checks are enforced here in the
+// service before the write transaction, and re-enforced transactionally in
+// Store.MarkReady under SELECT ... FOR UPDATE to guard against races.
+func (s *Service) MarkReady(ctx context.Context, orderID string, actor ActorKind, actorID string) (types.Order, error) {
+	if actor != ActorRestaurant {
+		return types.Order{}, ErrForbidden
+	}
+
+	order, err := s.store.GetByID(ctx, orderID)
+	if err != nil {
+		return types.Order{}, err
+	}
+	if order.RestaurantID != actorID {
+		return types.Order{}, ErrForbidden
+	}
+	if _, ok := FindTransition(order.Status, types.StatusReady, actor, TriggerRestaurantReady); !ok {
+		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, order.Status, types.StatusReady, actor, TriggerRestaurantReady)
+	}
+
+	return s.store.MarkReady(ctx, orderID, actorID)
+}
+
+// GetOrder loads an order by id and enforces the read authorization matrix
+// (docs/PLAN.md §7 #6): owner customer, the order's restaurant, the actively
+// assigned rider, or admin. Any other caller receives ErrForbidden.
+func (s *Service) GetOrder(ctx context.Context, orderID string, actor ActorKind, actorID string) (types.Order, error) {
+	order, err := s.store.GetByID(ctx, orderID)
+	if err != nil {
+		return types.Order{}, err
+	}
+	if !canReadOrder(order, actor, actorID) {
+		return types.Order{}, ErrForbidden
+	}
+	return order, nil
+}
+
+func canReadOrder(order types.Order, actor ActorKind, actorID string) bool {
+	switch actor {
+	case ActorAdmin:
+		return true
+	case ActorCustomer:
+		return order.CustomerID == actorID
+	case ActorRestaurant:
+		return order.RestaurantID == actorID
+	case ActorRider:
+		return order.AssignedRiderID != nil && *order.AssignedRiderID == actorID
+	default:
+		return false
 	}
 }
 

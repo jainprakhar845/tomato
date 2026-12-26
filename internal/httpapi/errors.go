@@ -13,6 +13,7 @@ const (
 	CodeForbidden            = "FORBIDDEN"
 	CodeNotFound             = "NOT_FOUND"
 	CodeConflict             = "CONFLICT"
+	CodeIllegalTransition    = "ILLEGAL_TRANSITION"
 	CodeIdempotencyKeyReused = "IDEMPOTENCY_KEY_REUSED"
 )
 

@@ -1,6 +1,7 @@
 package orders
 
 import (
+	"context"
 	"errors"
 	"math"
 	"reflect"
@@ -390,5 +391,425 @@ func TestRoundOrderItems_DoesNotMutateInput(t *testing.T) {
 	}
 	if items[0].Price != 0.336 {
 		t.Fatalf("input price mutated to %v, want 0.336", items[0].Price)
+	}
+}
+
+type stubOrderStore struct {
+	order            types.Order
+	getErr           error
+	transitionErr    error
+	markReadyErr     error
+	getCalls         int
+	transitionCalls  int
+	markReadyCalls   int
+	lastTransitionIn TransitionParams
+	lastMarkReadyID  string
+	lastMarkReadyRes string
+}
+
+func (s *stubOrderStore) CreateOrder(context.Context, CreateOrderParams) (types.Order, bool, error) {
+	return types.Order{}, false, errors.New("unexpected CreateOrder call")
+}
+
+func (s *stubOrderStore) GetByID(_ context.Context, _ string) (types.Order, error) {
+	s.getCalls++
+	if s.getErr != nil {
+		return types.Order{}, s.getErr
+	}
+	return s.order, nil
+}
+
+func (s *stubOrderStore) TransitionStatus(_ context.Context, params TransitionParams) (types.Order, error) {
+	s.transitionCalls++
+	s.lastTransitionIn = params
+	if s.transitionErr != nil {
+		return types.Order{}, s.transitionErr
+	}
+	out := s.order
+	out.Status = params.To
+	if params.CancelReason != "" {
+		r := params.CancelReason
+		out.CancelReason = &r
+	} else {
+		out.CancelReason = nil
+	}
+	return out, nil
+}
+
+func (s *stubOrderStore) MarkReady(_ context.Context, orderID, restaurantID string) (types.Order, error) {
+	s.markReadyCalls++
+	s.lastMarkReadyID = orderID
+	s.lastMarkReadyRes = restaurantID
+	if s.markReadyErr != nil {
+		return types.Order{}, s.markReadyErr
+	}
+	out := s.order
+	out.Status = types.StatusReady
+	return out, nil
+}
+
+func TestService_Transition_RejectsInvalidTupleBeforeStore(t *testing.T) {
+	cases := []struct {
+		name string
+		in   TransitionInput
+	}{
+		{
+			name: "restaurant cannot accept payment",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusPlaced,
+				To:      types.StatusAccepted,
+				Actor:   ActorRestaurant,
+				Trigger: TriggerPaymentSucceeded,
+			},
+		},
+		{
+			name: "customer cannot mark ready",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusAccepted,
+				To:      types.StatusReady,
+				Actor:   ActorCustomer,
+				Trigger: TriggerRestaurantReady,
+			},
+		},
+		{
+			name: "rider cannot skip picked up to delivered",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusReady,
+				To:      types.StatusDelivered,
+				Actor:   ActorRider,
+				Trigger: TriggerRiderDeliver,
+			},
+		},
+		{
+			name: "admin cannot cancel placed order",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusPlaced,
+				To:      types.StatusCancelled,
+				Actor:   ActorAdmin,
+				Trigger: TriggerAdminCancel,
+			},
+		},
+		{
+			name: "customer cannot use admin cancel trigger",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusAccepted,
+				To:      types.StatusCancelled,
+				Actor:   ActorCustomer,
+				Trigger: TriggerAdminCancel,
+			},
+		},
+		{
+			name: "terminal delivered order cannot transition",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusDelivered,
+				To:      types.StatusCancelled,
+				Actor:   ActorAdmin,
+				Trigger: TriggerAdminCancel,
+			},
+		},
+		{
+			name: "unknown actor rejected",
+			in: TransitionInput{
+				OrderID: "order-1",
+				From:    types.StatusAccepted,
+				To:      types.StatusReady,
+				Actor:   ActorKind("unknown"),
+				Trigger: TriggerRestaurantReady,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stubOrderStore{}
+			svc := newServiceWithStore(store)
+			_, err := svc.Transition(context.Background(), tc.in)
+			if !errors.Is(err, ErrIllegalTransition) {
+				t.Fatalf("err = %v, want ErrIllegalTransition", err)
+			}
+			if store.transitionCalls != 0 {
+				t.Fatalf("store.TransitionStatus called %d times, want 0", store.transitionCalls)
+			}
+		})
+	}
+}
+
+func TestService_Transition_ForwardsValidTransitionsAndCancelReasons(t *testing.T) {
+	cases := []struct {
+		name       string
+		in         TransitionInput
+		wantReason types.CancelReason
+	}{
+		{
+			name: "payment succeeded accepts placed order",
+			in: TransitionInput{
+				OrderID: "ord-1",
+				From:    types.StatusPlaced,
+				To:      types.StatusAccepted,
+				Actor:   ActorSystem,
+				Trigger: TriggerPaymentSucceeded,
+			},
+		},
+		{
+			name: "restaurant marks accepted order ready",
+			in: TransitionInput{
+				OrderID: "ord-2",
+				From:    types.StatusAccepted,
+				To:      types.StatusReady,
+				Actor:   ActorRestaurant,
+				Trigger: TriggerRestaurantReady,
+			},
+		},
+		{
+			name: "rider picks up ready order",
+			in: TransitionInput{
+				OrderID: "ord-3",
+				From:    types.StatusReady,
+				To:      types.StatusPickedUp,
+				Actor:   ActorRider,
+				Trigger: TriggerRiderPickup,
+			},
+		},
+		{
+			name: "rider delivers picked up order",
+			in: TransitionInput{
+				OrderID: "ord-4",
+				From:    types.StatusPickedUp,
+				To:      types.StatusDelivered,
+				Actor:   ActorRider,
+				Trigger: TriggerRiderDeliver,
+			},
+		},
+		{
+			name: "customer cancels placed order",
+			in: TransitionInput{
+				OrderID: "ord-5",
+				From:    types.StatusPlaced,
+				To:      types.StatusCancelled,
+				Actor:   ActorCustomer,
+				Trigger: TriggerCustomerCancel,
+			},
+			wantReason: types.CancelCustomerRequest,
+		},
+		{
+			name: "payment failed cancels placed order",
+			in: TransitionInput{
+				OrderID: "ord-6",
+				From:    types.StatusPlaced,
+				To:      types.StatusCancelled,
+				Actor:   ActorSystem,
+				Trigger: TriggerPaymentFailed,
+			},
+			wantReason: types.CancelPaymentFailed,
+		},
+		{
+			name: "unpaid expiry cancels placed order",
+			in: TransitionInput{
+				OrderID: "ord-7",
+				From:    types.StatusPlaced,
+				To:      types.StatusCancelled,
+				Actor:   ActorSystem,
+				Trigger: TriggerUnpaidExpiry,
+			},
+			wantReason: types.CancelPaymentTimeout,
+		},
+		{
+			name: "admin cancels ready order",
+			in: TransitionInput{
+				OrderID: "ord-8",
+				From:    types.StatusReady,
+				To:      types.StatusCancelled,
+				Actor:   ActorAdmin,
+				Trigger: TriggerAdminCancel,
+			},
+			wantReason: types.CancelAdminRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stubOrderStore{order: types.Order{ID: tc.in.OrderID, Status: tc.in.From}}
+			svc := newServiceWithStore(store)
+
+			got, err := svc.Transition(context.Background(), tc.in)
+			if err != nil {
+				t.Fatalf("Transition: %v", err)
+			}
+			if store.transitionCalls != 1 {
+				t.Fatalf("transitionCalls = %d, want 1", store.transitionCalls)
+			}
+			want := TransitionParams{
+				OrderID:      tc.in.OrderID,
+				From:         tc.in.From,
+				To:           tc.in.To,
+				CancelReason: tc.wantReason,
+			}
+			if store.lastTransitionIn != want {
+				t.Fatalf("TransitionParams = %#v, want %#v", store.lastTransitionIn, want)
+			}
+			if got.Status != tc.in.To {
+				t.Fatalf("returned Status = %s, want %s", got.Status, tc.in.To)
+			}
+		})
+	}
+}
+
+func TestService_GetOrder_AuthorizationMatrix(t *testing.T) {
+	riderID := "rider-owner"
+	baseOrder := types.Order{
+		ID:              "order-1",
+		CustomerID:      "cust-owner",
+		RestaurantID:    "rest-owner",
+		AssignedRiderID: &riderID,
+	}
+
+	cases := []struct {
+		name    string
+		order   types.Order
+		getErr  error
+		actor   ActorKind
+		actorID string
+		wantErr error
+	}{
+		{"owner customer allowed", baseOrder, nil, ActorCustomer, "cust-owner", nil},
+		{"owner restaurant allowed", baseOrder, nil, ActorRestaurant, "rest-owner", nil},
+		{"assigned rider allowed", baseOrder, nil, ActorRider, "rider-owner", nil},
+		{"admin allowed", baseOrder, nil, ActorAdmin, "admin-id", nil},
+		{"other customer forbidden", baseOrder, nil, ActorCustomer, "cust-other", ErrForbidden},
+		{"other restaurant forbidden", baseOrder, nil, ActorRestaurant, "rest-other", ErrForbidden},
+		{"other rider forbidden", baseOrder, nil, ActorRider, "rider-other", ErrForbidden},
+		{
+			name:    "unassigned rider forbidden",
+			order:   types.Order{ID: "order-1", CustomerID: "cust-owner", RestaurantID: "rest-owner"},
+			actor:   ActorRider,
+			actorID: "rider-owner",
+			wantErr: ErrForbidden,
+		},
+		{"system actor forbidden", baseOrder, nil, ActorSystem, "system", ErrForbidden},
+		{"unknown actor forbidden", baseOrder, nil, ActorKind("support"), "cust-owner", ErrForbidden},
+		{"missing order returns not found", types.Order{}, ErrOrderNotFound, ActorAdmin, "admin-id", ErrOrderNotFound},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stubOrderStore{order: tc.order, getErr: tc.getErr}
+			svc := newServiceWithStore(store)
+			got, err := svc.GetOrder(context.Background(), "order-1", tc.actor, tc.actorID)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got.ID != tc.order.ID {
+				t.Fatalf("got ID = %q, want %q", got.ID, tc.order.ID)
+			}
+		})
+	}
+}
+
+func TestService_MarkReady(t *testing.T) {
+	acceptedOrder := types.Order{
+		ID:           "order-1",
+		RestaurantID: "rest-owner",
+		Status:       types.StatusAccepted,
+	}
+
+	t.Run("owning restaurant marks accepted order ready", func(t *testing.T) {
+		store := &stubOrderStore{order: acceptedOrder}
+		svc := newServiceWithStore(store)
+
+		got, err := svc.MarkReady(context.Background(), "order-1", ActorRestaurant, "rest-owner")
+		if err != nil {
+			t.Fatalf("MarkReady: %v", err)
+		}
+		if got.Status != types.StatusReady {
+			t.Fatalf("status = %s, want READY", got.Status)
+		}
+		if store.getCalls != 1 || store.markReadyCalls != 1 {
+			t.Fatalf("getCalls=%d markReadyCalls=%d, want 1 and 1", store.getCalls, store.markReadyCalls)
+		}
+		if store.lastMarkReadyID != "order-1" || store.lastMarkReadyRes != "rest-owner" {
+			t.Fatalf("MarkReady forwarded (%q, %q), want (order-1, rest-owner)", store.lastMarkReadyID, store.lastMarkReadyRes)
+		}
+	})
+
+	for _, actor := range []ActorKind{ActorCustomer, ActorRider, ActorAdmin, ActorSystem, ActorKind("unknown")} {
+		t.Run("non-restaurant rejected before store/"+string(actor), func(t *testing.T) {
+			store := &stubOrderStore{order: acceptedOrder}
+			svc := newServiceWithStore(store)
+
+			_, err := svc.MarkReady(context.Background(), "order-1", actor, "rest-owner")
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("err = %v, want ErrForbidden", err)
+			}
+			if store.getCalls != 0 || store.markReadyCalls != 0 {
+				t.Fatalf("store called unexpectedly: getCalls=%d markReadyCalls=%d", store.getCalls, store.markReadyCalls)
+			}
+		})
+	}
+
+	t.Run("other restaurant forbidden even on placed order", func(t *testing.T) {
+		store := &stubOrderStore{order: types.Order{
+			ID:           "order-1",
+			RestaurantID: "rest-owner",
+			Status:       types.StatusPlaced,
+		}}
+		svc := newServiceWithStore(store)
+
+		_, err := svc.MarkReady(context.Background(), "order-1", ActorRestaurant, "rest-other")
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, want ErrForbidden", err)
+		}
+		if store.markReadyCalls != 0 {
+			t.Fatalf("store.MarkReady called %d times, want 0", store.markReadyCalls)
+		}
+	})
+
+	t.Run("missing order returns not found before write", func(t *testing.T) {
+		store := &stubOrderStore{getErr: ErrOrderNotFound}
+		svc := newServiceWithStore(store)
+
+		_, err := svc.MarkReady(context.Background(), "order-missing", ActorRestaurant, "rest-owner")
+		if !errors.Is(err, ErrOrderNotFound) {
+			t.Fatalf("err = %v, want ErrOrderNotFound", err)
+		}
+		if store.markReadyCalls != 0 {
+			t.Fatalf("store.MarkReady called %d times, want 0", store.markReadyCalls)
+		}
+	})
+
+	for _, status := range []types.OrderStatus{
+		types.StatusPlaced,
+		types.StatusReady,
+		types.StatusPickedUp,
+		types.StatusDelivered,
+		types.StatusCancelled,
+	} {
+		t.Run("illegal source status stopped at service/"+string(status), func(t *testing.T) {
+			store := &stubOrderStore{order: types.Order{
+				ID:           "order-1",
+				RestaurantID: "rest-owner",
+				Status:       status,
+			}}
+			svc := newServiceWithStore(store)
+
+			_, err := svc.MarkReady(context.Background(), "order-1", ActorRestaurant, "rest-owner")
+			if !errors.Is(err, ErrIllegalTransition) {
+				t.Fatalf("err = %v, want ErrIllegalTransition", err)
+			}
+			if store.markReadyCalls != 0 {
+				t.Fatalf("store.MarkReady called %d times, want 0 (service must stop illegal transition)", store.markReadyCalls)
+			}
+		})
 	}
 }

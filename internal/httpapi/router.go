@@ -6,7 +6,10 @@ import (
 	"net/http"
 
 	"github.com/jainprakhar845/tomato/internal/auth"
+	"github.com/jainprakhar845/tomato/internal/eval"
 	"github.com/jainprakhar845/tomato/internal/orders"
+	"github.com/jainprakhar845/tomato/internal/payments"
+	"github.com/jainprakhar845/tomato/internal/riders"
 )
 
 // Router dispatches requests by path and method. It is built on net/http's
@@ -57,10 +60,39 @@ func (r *Router) HandleRole(method, path string, h http.Handler, roles ...auth.R
 	r.register(method, path, requireRoles(r.authn, h, roles...))
 }
 
-// RegisterOrders mounts the order routes handled by svc.
-func (r *Router) RegisterOrders(svc *orders.Service) {
-	h := &ordersHandler{svc: svc}
+// RegisterOrders mounts the order routes handled by svc. enqueuer publishes
+// dispatch:ready wake-up jobs after READY commits.
+func (r *Router) RegisterOrders(svc *orders.Service, enqueuer DispatchEnqueuer) {
+	h := &ordersHandler{svc: svc, enqueuer: enqueuer}
 	r.HandleRole(http.MethodPost, "/api/orders", http.HandlerFunc(h.create), auth.RoleCustomer)
+	r.HandleRole(http.MethodGet, "/api/orders/{id}", http.HandlerFunc(h.get),
+		auth.RoleCustomer, auth.RoleRestaurant, auth.RoleRider, auth.RoleAdmin)
+	r.HandleRole(http.MethodPost, "/api/orders/{id}/status", http.HandlerFunc(h.updateStatus),
+		auth.RoleCustomer, auth.RoleRestaurant, auth.RoleRider, auth.RoleAdmin)
+}
+
+// RegisterRiders mounts the rider routes handled by svc.
+func (r *Router) RegisterRiders(svc *riders.Service) {
+	h := &ridersHandler{svc: svc}
+	r.HandleRole(http.MethodPost, "/api/riders/{id}/location", http.HandlerFunc(h.updateLocation), auth.RoleRider)
+}
+
+// RegisterEval mounts the eval test hooks. Callers MUST invoke this only when
+// EVAL_ENABLED=true so both routes return 404 when the flag is off
+// (PLAN §7 #10, #13).
+//
+// OUT-OF-BRIEF: A9 (eval actor seeding), A13 (admin JWT minting).
+func (r *Router) RegisterEval(svc *eval.Service) {
+	h := &evalHandler{svc: svc}
+	r.Handle(http.MethodPost, "/api/eval/actors", http.HandlerFunc(h.createActors))
+	r.Handle(http.MethodPost, "/api/eval/admin", http.HandlerFunc(h.issueAdmin))
+}
+
+// RegisterPayments mounts the payment webhook route. Authentication is the
+// X-Signature HMAC-SHA256 header rather than a bearer JWT (PLAN §7 #8, §9).
+func (r *Router) RegisterPayments(svc *payments.Service) {
+	h := &paymentsHandler{svc: svc}
+	r.Handle(http.MethodPost, "/api/payments/webhook", http.HandlerFunc(h.webhook))
 }
 
 func (r *Router) register(method, path string, h http.Handler) {

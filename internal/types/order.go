@@ -31,7 +31,8 @@ const (
 
 // Order mirrors one row of the orders table (db/migrations/0001_core.sql).
 // Nullable timestamps and ids use pointers; a nil CancelReason means the
-// column is NULL.
+// column is NULL. AssignedRiderID is not a column on orders: it is populated
+// by joining the active assignment on read queries.
 type Order struct {
 	ID                 string
 	CityID             string
@@ -47,6 +48,7 @@ type Order struct {
 	PaymentDueAt       time.Time
 	FencingToken       int64
 	ActiveAssignmentID *string
+	AssignedRiderID    *string
 	PlacedAt           time.Time
 	AcceptedAt         *time.Time
 	ReadyAt            *time.Time
