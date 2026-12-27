@@ -400,14 +400,17 @@ type stubOrderStore struct {
 	transitionErr       error
 	markReadyErr        error
 	riderTransitionErr  error
+	cancelOrderErr      error
 	getCalls            int
 	transitionCalls     int
 	markReadyCalls      int
 	riderTransitionCall int
+	cancelOrderCalls    int
 	lastTransitionIn    TransitionParams
 	lastMarkReadyID     string
 	lastMarkReadyRes    string
 	lastRiderTransIn    RiderTransitionParams
+	lastCancelOrderIn   CancelOrderParams
 }
 
 func (s *stubOrderStore) CreateOrder(context.Context, CreateOrderParams) (types.Order, bool, error) {
@@ -465,6 +468,22 @@ func (s *stubOrderStore) RiderTransition(_ context.Context, params RiderTransiti
 	} else {
 		out.AssignedRiderID = nil
 	}
+	return out, nil
+}
+
+func (s *stubOrderStore) CancelOrder(_ context.Context, params CancelOrderParams) (types.Order, error) {
+	s.cancelOrderCalls++
+	s.lastCancelOrderIn = params
+	if s.cancelOrderErr != nil {
+		return types.Order{}, s.cancelOrderErr
+	}
+	out := s.order
+	out.Status = types.StatusCancelled
+	reason := types.CancelCustomerRequest
+	if params.Actor == ActorAdmin {
+		reason = types.CancelAdminRequest
+	}
+	out.CancelReason = &reason
 	return out, nil
 }
 
@@ -941,6 +960,70 @@ func TestService_RiderTransitions(t *testing.T) {
 			_, err = svc.MarkDelivered(context.Background(), "order-1", ActorRider, "rider-1", "city-1")
 			if !errors.Is(err, sentinel) {
 				t.Fatalf("MarkDelivered err = %v, want %v", err, sentinel)
+			}
+		})
+	}
+}
+
+func TestService_CancelOrder(t *testing.T) {
+	t.Run("forwards customer cancel directly to store transaction", func(t *testing.T) {
+		store := &stubOrderStore{order: types.Order{ID: "order-1", Status: types.StatusPlaced}}
+		svc := newServiceWithStore(store)
+
+		got, err := svc.CancelOrder(context.Background(), "order-1", ActorCustomer, "cust-1")
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if got.Status != types.StatusCancelled || got.CancelReason == nil || *got.CancelReason != types.CancelCustomerRequest {
+			t.Fatalf("unexpected cancelled order: %+v", got)
+		}
+		want := CancelOrderParams{OrderID: "order-1", Actor: ActorCustomer, ActorID: "cust-1"}
+		if store.cancelOrderCalls != 1 || store.lastCancelOrderIn != want {
+			t.Fatalf("calls=%d params=%#v, want 1 and %#v", store.cancelOrderCalls, store.lastCancelOrderIn, want)
+		}
+		if store.getCalls != 0 {
+			t.Fatalf("getCalls = %d, want 0 (ownership and transition run inside transaction)", store.getCalls)
+		}
+	})
+
+	t.Run("forwards admin cancel directly to store transaction", func(t *testing.T) {
+		store := &stubOrderStore{order: types.Order{ID: "order-1", Status: types.StatusAccepted}}
+		svc := newServiceWithStore(store)
+
+		got, err := svc.CancelOrder(context.Background(), "order-1", ActorAdmin, "admin-1")
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if got.Status != types.StatusCancelled || got.CancelReason == nil || *got.CancelReason != types.CancelAdminRequest {
+			t.Fatalf("unexpected cancelled order: %+v", got)
+		}
+		want := CancelOrderParams{OrderID: "order-1", Actor: ActorAdmin, ActorID: "admin-1"}
+		if store.cancelOrderCalls != 1 || store.lastCancelOrderIn != want {
+			t.Fatalf("calls=%d params=%#v, want 1 and %#v", store.cancelOrderCalls, store.lastCancelOrderIn, want)
+		}
+	})
+
+	for _, actor := range []ActorKind{ActorRestaurant, ActorRider, ActorSystem, ActorKind("unknown")} {
+		t.Run("rejects disallowed actor before store/"+string(actor), func(t *testing.T) {
+			store := &stubOrderStore{}
+			svc := newServiceWithStore(store)
+			_, err := svc.CancelOrder(context.Background(), "order-1", actor, "actor-1")
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("err = %v, want ErrForbidden", err)
+			}
+			if store.cancelOrderCalls != 0 || store.getCalls != 0 {
+				t.Fatalf("store called unexpectedly: cancel=%d get=%d", store.cancelOrderCalls, store.getCalls)
+			}
+		})
+	}
+
+	for _, sentinel := range []error{ErrOrderNotFound, ErrForbidden, ErrIllegalTransition} {
+		t.Run("propagates store error/"+sentinel.Error(), func(t *testing.T) {
+			store := &stubOrderStore{cancelOrderErr: sentinel}
+			svc := newServiceWithStore(store)
+			_, err := svc.CancelOrder(context.Background(), "order-1", ActorCustomer, "cust-1")
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("err = %v, want %v", err, sentinel)
 			}
 		})
 	}

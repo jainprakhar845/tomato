@@ -976,7 +976,7 @@ func TestUpdateOrderStatus_AuthAndTransitionFailures(t *testing.T) {
 		})
 	}
 
-	for _, target := range []string{"PLACED", "ACCEPTED", "CANCELLED", "CANCEL"} {
+	for _, target := range []string{"PLACED", "ACCEPTED"} {
 		t.Run("unsupported target status/"+target, func(t *testing.T) {
 			rec := postOrderStatus(env.router, restTok, acceptedID, fmt.Sprintf(`{"status":%q}`, target))
 			requireErrorEnvelope(t, rec, http.StatusConflict, CodeIllegalTransition)
@@ -985,6 +985,27 @@ func TestUpdateOrderStatus_AuthAndTransitionFailures(t *testing.T) {
 				t.Fatalf("unexpected stream job enqueued for %s: %d", acceptedID, len(jobs))
 			}
 		})
+	}
+
+	// T16 implemented CANCELLED/CANCEL: restaurant and rider callers are now
+	// rejected with 403 FORBIDDEN (matching READY and PICKED_UP/DELIVERED guards).
+	for _, target := range []string{"CANCELLED", "CANCEL"} {
+		for _, tc := range []struct {
+			name  string
+			token string
+		}{
+			{"restaurant", restTok},
+			{"rider", riderTok},
+		} {
+			t.Run("forbidden/"+target+"/"+tc.name, func(t *testing.T) {
+				rec := postOrderStatus(env.router, tc.token, acceptedID, fmt.Sprintf(`{"status":%q}`, target))
+				requireErrorEnvelope(t, rec, http.StatusForbidden, CodeForbidden)
+				assertNoDS(t, acceptedID)
+				if jobs := readJobsForOrder(t, env.redis, startID, acceptedID); len(jobs) != 0 {
+					t.Fatalf("unexpected stream job enqueued for %s: %d", acceptedID, len(jobs))
+				}
+			})
+		}
 	}
 
 	for _, target := range []string{"PICKED_UP", "DELIVERED"} {
@@ -1396,4 +1417,457 @@ VALUES ($1, $2, 2, 'ACTIVE', now() + interval '5 minutes') RETURNING id`, orderI
 			t.Fatalf("aid2 status = %s, want COMPLETED", assignStatus)
 		}
 	})
+}
+
+type httpOutboxRow struct {
+	RecipientType string
+	RecipientID   string
+	Type          string
+	Payload       map[string]any
+}
+
+func readHTTPOutbox(t *testing.T, env orderTestEnv) []httpOutboxRow {
+	t.Helper()
+	rows, err := env.pool.Query(context.Background(), `
+SELECT recipient_type, recipient_id, type, payload::text
+FROM notifications_outbox
+ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query notifications_outbox: %v", err)
+	}
+	defer rows.Close()
+	var out []httpOutboxRow
+	for rows.Next() {
+		var r httpOutboxRow
+		var raw string
+		if err := rows.Scan(&r.RecipientType, &r.RecipientID, &r.Type, &raw); err != nil {
+			t.Fatalf("scan outbox row: %v", err)
+		}
+		if err := json.Unmarshal([]byte(raw), &r.Payload); err != nil {
+			t.Fatalf("unmarshal outbox payload %q: %v", raw, err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate outbox rows: %v", err)
+	}
+	return out
+}
+
+// R23: A customer cancels while an offer is pending -> offer is REVOKED
+// (ORDER_CANCELLED), later accept gets 409 OFFER_REVOKED, restaurant and refund
+// outbox rows exist (no rider row).
+func TestCancel_DuringOffer(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R23City")
+	riderID, riderTok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	orderID := seedReadyOrderSQL(t, env, a, "r23-order")
+
+	offerStore := dispatch.NewOfferStore(env.pool)
+	offerSvc := dispatch.NewOfferService(offerStore)
+	env.router.RegisterOffers(offerSvc)
+	offer, err := offerStore.CreateOffer(context.Background(), dispatch.CreateOfferParams{
+		OrderID:        orderID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+
+	cancelRec := postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCELLED"}`)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+	}
+	body := decodeOrderBody(t, cancelRec)
+	if body["id"] != orderID || body["status"] != "CANCELLED" || body["cancel_reason"] != "CUSTOMER_REQUEST" || body["cancelled_at"] == nil {
+		t.Fatalf("unexpected cancel response: %#v", body)
+	}
+
+	var offerStatus string
+	var revokeReason *string
+	var endedAt *time.Time
+	if err := env.pool.QueryRow(context.Background(), `SELECT status, revoke_reason, ended_at FROM offers WHERE id = $1`, offer.ID).Scan(&offerStatus, &revokeReason, &endedAt); err != nil {
+		t.Fatalf("query offer: %v", err)
+	}
+	if offerStatus != "REVOKED" || revokeReason == nil || *revokeReason != "ORDER_CANCELLED" || endedAt == nil {
+		t.Fatalf("offer = (%s, %v, %v), want (REVOKED, ORDER_CANCELLED, non-nil)", offerStatus, revokeReason, endedAt)
+	}
+
+	// Later accept gets 409 OFFER_REVOKED.
+	acceptRec := postAcceptOffer(env.router, riderTok, riderID, offer.ID)
+	requireErrorEnvelope(t, acceptRec, http.StatusConflict, CodeOfferRevoked)
+
+	// Restaurant and refund outbox rows exist; no rider revocation row.
+	outbox := readHTTPOutbox(t, env)
+	if len(outbox) != 2 {
+		t.Fatalf("outbox rows = %d, want 2 (%#v)", len(outbox), outbox)
+	}
+	if outbox[0].Type != "RESTAURANT_ORDER_CANCELLED" || outbox[0].RecipientID != a.restaurantID {
+		t.Fatalf("outbox[0] = %#v, want RESTAURANT_ORDER_CANCELLED", outbox[0])
+	}
+	if outbox[1].Type != "CUSTOMER_REFUND_REQUESTED" || outbox[1].RecipientID != a.customerID {
+		t.Fatalf("outbox[1] = %#v, want CUSTOMER_REFUND_REQUESTED", outbox[1])
+	}
+}
+
+// R24: A customer cancels a PICKED_UP order -> assignment is REVOKED, rider's
+// DELIVERED gets 409, restaurant, refund, and rider outbox rows exist.
+func TestCancel_AfterPickup_EvictsRider(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R24City")
+	riderID, riderTok := seedRiderWithCapacity(t, env, a.cityID, 1)
+	orderID := seedReadyOrderSQL(t, env, a, "r24-order")
+	aid := createOfferAndAccept(t, env, orderID, a.cityID, riderID, riderTok)
+
+	if rec := postOrderStatus(env.router, riderTok, orderID, `{"status":"PICKED_UP"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PICKED_UP status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	cancelRec := postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCEL"}`)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+	}
+	body := decodeOrderBody(t, cancelRec)
+	if body["status"] != "CANCELLED" || body["cancel_reason"] != "CUSTOMER_REQUEST" {
+		t.Fatalf("unexpected cancel response: %#v", body)
+	}
+	if _, ok := body["rider_id"]; ok {
+		t.Fatalf("rider_id leaked on cancelled order: %#v", body)
+	}
+
+	ctx := context.Background()
+	var assignStatus string
+	var endedAt *time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &endedAt); err != nil {
+		t.Fatalf("query assignment: %v", err)
+	}
+	if assignStatus != "REVOKED" || endedAt == nil {
+		t.Fatalf("assignment = (%s, %v), want (REVOKED, non-nil)", assignStatus, endedAt)
+	}
+	var activeAID *string
+	if err := env.pool.QueryRow(ctx, `SELECT active_assignment_id FROM orders WHERE id = $1`, orderID).Scan(&activeAID); err != nil {
+		t.Fatalf("query active_assignment_id: %v", err)
+	}
+	if activeAID != nil {
+		t.Fatalf("active_assignment_id = %v, want nil", *activeAID)
+	}
+
+	// Rider's DELIVERED fails with 409 CONFLICT and read fails with 403 FORBIDDEN.
+	requireErrorEnvelope(t, postOrderStatus(env.router, riderTok, orderID, `{"status":"DELIVERED"}`), http.StatusConflict, CodeConflict)
+	requireErrorEnvelope(t, getOrderReq(env.router, riderTok, orderID), http.StatusForbidden, CodeForbidden)
+
+	// All 3 compensation outbox rows exist.
+	outbox := readHTTPOutbox(t, env)
+	if len(outbox) != 3 {
+		t.Fatalf("outbox rows = %d, want 3 (%#v)", len(outbox), outbox)
+	}
+	if outbox[0].Type != "RESTAURANT_ORDER_CANCELLED" || outbox[0].RecipientID != a.restaurantID {
+		t.Fatalf("outbox[0] = %#v, want RESTAURANT_ORDER_CANCELLED", outbox[0])
+	}
+	if outbox[1].Type != "CUSTOMER_REFUND_REQUESTED" || outbox[1].RecipientID != a.customerID {
+		t.Fatalf("outbox[1] = %#v, want CUSTOMER_REFUND_REQUESTED", outbox[1])
+	}
+	if outbox[2].Type != "RIDER_ORDER_REVOKED" || outbox[2].RecipientID != riderID {
+		t.Fatalf("outbox[2] = %#v, want RIDER_ORDER_REVOKED for %s", outbox[2], riderID)
+	}
+	if outbox[2].Payload["assignment_id"] != aid || outbox[2].Payload["order_id"] != orderID {
+		t.Fatalf("outbox[2] payload = %#v", outbox[2].Payload)
+	}
+
+	// Evicted capacity-1 rider is free for a new order.
+	order2ID := seedReadyOrderSQL(t, env, a, "r24-order-2")
+	offer2, err := dispatch.NewOfferStore(env.pool).CreateOffer(ctx, dispatch.CreateOfferParams{
+		OrderID:        order2ID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer order2 after eviction: %v", err)
+	}
+	if offer2.OrderID != order2ID {
+		t.Fatalf("unexpected offer2: %+v", offer2)
+	}
+}
+
+// R25: A customer cancels a PLACED order -> CANCELLED, no outbox rows.
+func TestCancel_AtPlaced_NoCompensation(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R25City")
+
+	createRec := postOrder(env.router, a.custToken, "r25-order", fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":85.5}`, a.restaurantID))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create order status = %d, want 201", createRec.Code)
+	}
+	orderID := decodeOrderBody(t, createRec)["id"].(string)
+
+	cancelRec := postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCELLED"}`)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+	}
+	body := decodeOrderBody(t, cancelRec)
+	if body["status"] != "CANCELLED" || body["cancel_reason"] != "CUSTOMER_REQUEST" || body["cancelled_at"] == nil {
+		t.Fatalf("unexpected cancel response: %#v", body)
+	}
+	if outbox := readHTTPOutbox(t, env); len(outbox) != 0 {
+		t.Fatalf("outbox rows = %d, want 0 (%#v)", len(outbox), outbox)
+	}
+
+	// Duplicate cancel returns 409 ILLEGAL_TRANSITION.
+	requireErrorEnvelope(t, postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCELLED"}`), http.StatusConflict, CodeIllegalTransition)
+}
+
+// R27: READY -> PLACED, restaurant marking unpaid order READY, customer
+// cancelling DELIVERED order -> 409 (or 400); status unchanged.
+func TestTransitions_Illegal(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R27City")
+	restTok := issueTestToken(t, env.auth, a.restaurantID, auth.RoleRestaurant, a.cityID)
+	adminTok := issueTestToken(t, env.auth, auth.AdminSubjectID, auth.RoleAdmin, "")
+	ctx := context.Background()
+
+	assertStatus := func(t *testing.T, orderID, want string) {
+		t.Helper()
+		var got string
+		if err := env.pool.QueryRow(ctx, `SELECT status FROM orders WHERE id = $1`, orderID).Scan(&got); err != nil {
+			t.Fatalf("query status: %v", err)
+		}
+		if got != want {
+			t.Fatalf("order %s status = %s, want %s", orderID, got, want)
+		}
+	}
+
+	t.Run("READY to PLACED rejected with 409", func(t *testing.T) {
+		orderID := seedReadyOrderSQL(t, env, a, "r27-ready-placed")
+		requireErrorEnvelope(t, postOrderStatus(env.router, restTok, orderID, `{"status":"PLACED"}`), http.StatusConflict, CodeIllegalTransition)
+		assertStatus(t, orderID, "READY")
+	})
+
+	t.Run("restaurant marking unpaid PLACED order READY rejected with 409", func(t *testing.T) {
+		rec := postOrder(env.router, a.custToken, "r27-unpaid-ready", fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":50}`, a.restaurantID))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create status = %d, want 201", rec.Code)
+		}
+		orderID := decodeOrderBody(t, rec)["id"].(string)
+		requireErrorEnvelope(t, postOrderStatus(env.router, restTok, orderID, `{"status":"READY"}`), http.StatusConflict, CodeIllegalTransition)
+		assertStatus(t, orderID, "PLACED")
+	})
+
+	t.Run("customer cancelling DELIVERED order rejected with 409", func(t *testing.T) {
+		orderID := seedReadyOrderSQL(t, env, a, "r27-del-cancel")
+		if _, err := env.pool.Exec(ctx, `UPDATE orders SET status = 'DELIVERED', delivered_at = now() WHERE id = $1`, orderID); err != nil {
+			t.Fatalf("set DELIVERED: %v", err)
+		}
+		requireErrorEnvelope(t, postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCELLED"}`), http.StatusConflict, CodeIllegalTransition)
+		requireErrorEnvelope(t, postOrderStatus(env.router, adminTok, orderID, `{"status":"CANCELLED"}`), http.StatusConflict, CodeIllegalTransition)
+		assertStatus(t, orderID, "DELIVERED")
+	})
+
+	if outbox := readHTTPOutbox(t, env); len(outbox) != 0 {
+		t.Fatalf("outbox rows after illegal transitions = %d, want 0", len(outbox))
+	}
+}
+
+// T16 acceptance criterion + admin cancellation + authz matrix.
+func TestCancel_AcceptedAndAdminAndAuthFailures(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "CancelHTTPMatrixCity")
+	adminTok := issueTestToken(t, env.auth, auth.AdminSubjectID, auth.RoleAdmin, "")
+	restTok := issueTestToken(t, env.auth, a.restaurantID, auth.RoleRestaurant, a.cityID)
+	_, riderTok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	ctx := context.Background()
+
+	var otherCustID string
+	if err := env.pool.QueryRow(ctx, `INSERT INTO customers (city_id, name) VALUES ($1, 'other-cust') RETURNING id`, a.cityID).Scan(&otherCustID); err != nil {
+		t.Fatalf("seed other customer: %v", err)
+	}
+	otherCustTok := issueTestToken(t, env.auth, otherCustID, auth.RoleCustomer, a.cityID)
+
+	newOrder := func(key, status string) string {
+		rec := postOrder(env.router, a.custToken, key, fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":175.25}`, a.restaurantID))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create order (%s) status = %d, want 201", key, rec.Code)
+		}
+		id := decodeOrderBody(t, rec)["id"].(string)
+		if status != "PLACED" {
+			if _, err := env.pool.Exec(ctx, `UPDATE orders SET status = $1, accepted_at = now() WHERE id = $2`, status, id); err != nil {
+				t.Fatalf("set status %s: %v", status, err)
+			}
+		}
+		return id
+	}
+
+	t.Run("customer cancel at ACCEPTED writes restaurant and refund outbox rows", func(t *testing.T) {
+		subEnv := newOrderTestEnv(t)
+		sa := subEnv.seedCity(t, "CancelAccSubCity")
+		rec := postOrder(subEnv.router, sa.custToken, "acc-cancel-1", fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":175.25}`, sa.restaurantID))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create order status = %d, want 201", rec.Code)
+		}
+		id := decodeOrderBody(t, rec)["id"].(string)
+		if _, err := subEnv.pool.Exec(ctx, `UPDATE orders SET status = 'ACCEPTED', accepted_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("set ACCEPTED: %v", err)
+		}
+
+		cancelRec := postOrderStatus(subEnv.router, sa.custToken, id, `{"status":"CANCELLED"}`)
+		if cancelRec.Code != http.StatusOK {
+			t.Fatalf("cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+		}
+		body := decodeOrderBody(t, cancelRec)
+		if body["status"] != "CANCELLED" || body["cancel_reason"] != "CUSTOMER_REQUEST" {
+			t.Fatalf("unexpected body: %#v", body)
+		}
+		outbox := readHTTPOutbox(t, subEnv)
+		if len(outbox) != 2 {
+			t.Fatalf("outbox rows = %d, want 2 (%#v)", len(outbox), outbox)
+		}
+		if outbox[0].Type != "RESTAURANT_ORDER_CANCELLED" || outbox[0].RecipientID != sa.restaurantID {
+			t.Fatalf("outbox[0] = %#v", outbox[0])
+		}
+		if outbox[1].Type != "CUSTOMER_REFUND_REQUESTED" || outbox[1].RecipientID != sa.customerID || outbox[1].Payload["amount"] != "175.25" {
+			t.Fatalf("outbox[1] = %#v", outbox[1])
+		}
+	})
+
+	t.Run("admin cancel at ACCEPTED sets ADMIN_REQUEST and writes 2 outbox rows", func(t *testing.T) {
+		subEnv := newOrderTestEnv(t)
+		sa := subEnv.seedCity(t, "AdminCancelAccCity")
+		subAdminTok := issueTestToken(t, subEnv.auth, auth.AdminSubjectID, auth.RoleAdmin, "")
+		rec := postOrder(subEnv.router, sa.custToken, "adm-acc-1", fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":200}`, sa.restaurantID))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create status = %d, want 201", rec.Code)
+		}
+		id := decodeOrderBody(t, rec)["id"].(string)
+		if _, err := subEnv.pool.Exec(ctx, `UPDATE orders SET status = 'ACCEPTED', accepted_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("set ACCEPTED: %v", err)
+		}
+
+		cancelRec := postOrderStatus(subEnv.router, subAdminTok, id, `{"status":"CANCELLED"}`)
+		if cancelRec.Code != http.StatusOK {
+			t.Fatalf("admin cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+		}
+		body := decodeOrderBody(t, cancelRec)
+		if body["status"] != "CANCELLED" || body["cancel_reason"] != "ADMIN_REQUEST" {
+			t.Fatalf("unexpected body: %#v", body)
+		}
+		outbox := readHTTPOutbox(t, subEnv)
+		if len(outbox) != 2 {
+			t.Fatalf("outbox rows = %d, want 2", len(outbox))
+		}
+	})
+
+	placedID := newOrder("auth-placed", "PLACED")
+	acceptedID := newOrder("auth-accepted", "ACCEPTED")
+	deliveredID := newOrder("auth-delivered", "DELIVERED")
+
+	t.Run("admin cannot cancel PLACED order", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, adminTok, placedID, `{"status":"CANCELLED"}`), http.StatusConflict, CodeIllegalTransition)
+	})
+	t.Run("non-owner customer gets 403 without leaking status", func(t *testing.T) {
+		for _, id := range []string{placedID, acceptedID, deliveredID} {
+			requireErrorEnvelope(t, postOrderStatus(env.router, otherCustTok, id, `{"status":"CANCELLED"}`), http.StatusForbidden, CodeForbidden)
+		}
+	})
+	t.Run("restaurant and rider get 403 on CANCELLED and CANCEL", func(t *testing.T) {
+		for _, tok := range []string{restTok, riderTok} {
+			for _, st := range []string{"CANCELLED", "CANCEL"} {
+				requireErrorEnvelope(t, postOrderStatus(env.router, tok, acceptedID, fmt.Sprintf(`{"status":%q}`, st)), http.StatusForbidden, CodeForbidden)
+			}
+		}
+	})
+	t.Run("missing token returns 401 and unknown order returns 404", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, "", acceptedID, `{"status":"CANCELLED"}`), http.StatusUnauthorized, CodeUnauthorized)
+		requireErrorEnvelope(t, postOrderStatus(env.router, adminTok, "99999999-9999-4999-8999-999999999999", `{"status":"CANCELLED"}`), http.StatusNotFound, CodeNotFound)
+		requireErrorEnvelope(t, postOrderStatus(env.router, adminTok, "bad-id", `{"status":"CANCELLED"}`), http.StatusBadRequest, CodeValidationError)
+	})
+	t.Run("uppercase customer UUID claim cancels own order", func(t *testing.T) {
+		upperCustTok := issueTestToken(t, env.auth, strings.ToUpper(a.customerID), auth.RoleCustomer, strings.ToUpper(a.cityID))
+		rec := postOrderStatus(env.router, upperCustTok, placedID, `{"status":"CANCEL"}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if body := decodeOrderBody(t, rec); body["cancel_reason"] != "CUSTOMER_REQUEST" {
+			t.Fatalf("unexpected body: %#v", body)
+		}
+	})
+}
+
+func TestCancel_ConcurrentWithAcceptOffer(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "CancelVsAcceptOfferCity")
+	riderID, riderTok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	orderID := seedReadyOrderSQL(t, env, a, "cancel-accept-race")
+
+	offerStore := dispatch.NewOfferStore(env.pool)
+	offerSvc := dispatch.NewOfferService(offerStore)
+	env.router.RegisterOffers(offerSvc)
+	offer, err := offerStore.CreateOffer(context.Background(), dispatch.CreateOfferParams{
+		OrderID:        orderID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+
+	start := make(chan struct{})
+	var cancelRec, acceptRec *httptest.ResponseRecorder
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		cancelRec = postOrderStatus(env.router, a.custToken, orderID, `{"status":"CANCELLED"}`)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		acceptRec = postAcceptOffer(env.router, riderTok, riderID, offer.ID)
+	}()
+	close(start)
+	wg.Wait()
+
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d, want 200; body=%s", cancelRec.Code, cancelRec.Body.String())
+	}
+
+	ctx := context.Background()
+	var offerStatus string
+	if err := env.pool.QueryRow(ctx, `SELECT status FROM offers WHERE id = $1`, offer.ID).Scan(&offerStatus); err != nil {
+		t.Fatalf("query offer: %v", err)
+	}
+	var activeAssignCount int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM assignments WHERE order_id = $1 AND status = 'ACTIVE'`, orderID).Scan(&activeAssignCount); err != nil {
+		t.Fatalf("count active assignments: %v", err)
+	}
+	if activeAssignCount != 0 {
+		t.Fatalf("active assignments after cancel = %d, want 0", activeAssignCount)
+	}
+	outbox := readHTTPOutbox(t, env)
+
+	switch acceptRec.Code {
+	case http.StatusConflict:
+		// Cancel won first: offer revoked, no assignment created, 2 outbox rows.
+		requireErrorEnvelope(t, acceptRec, http.StatusConflict, CodeOfferRevoked)
+		if offerStatus != "REVOKED" || len(outbox) != 2 {
+			t.Fatalf("cancel won: offer=%s outbox=%d, want REVOKED and 2", offerStatus, len(outbox))
+		}
+	case http.StatusOK:
+		// Accept won first: cancel must have revoked the new assignment and written 3 outbox rows.
+		if offerStatus != "ACCEPTED" || len(outbox) != 3 {
+			t.Fatalf("accept won: offer=%s outbox=%d, want ACCEPTED and 3", offerStatus, len(outbox))
+		}
+		var assignStatus string
+		if err := env.pool.QueryRow(ctx, `SELECT status FROM assignments WHERE order_id = $1`, orderID).Scan(&assignStatus); err != nil {
+			t.Fatalf("query assignment: %v", err)
+		}
+		if assignStatus != "REVOKED" {
+			t.Fatalf("accept won then cancelled: assignment=%s, want REVOKED", assignStatus)
+		}
+	default:
+		t.Fatalf("accept status = %d, want 200 or 409; body=%s", acceptRec.Code, acceptRec.Body.String())
+	}
 }

@@ -2,6 +2,7 @@ package orders
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1519,6 +1520,573 @@ func TestStore_RiderTransition_ConcurrentRaces(t *testing.T) {
 			}
 			if got.Status != types.StatusPickedUp || got.AssignedRiderID == nil || *got.AssignedRiderID != rider1 {
 				t.Fatalf("pickup won but order = (status=%s, rider=%v), want (PICKED_UP, %s)", got.Status, got.AssignedRiderID, rider1)
+			}
+		}
+	})
+}
+
+type outboxRow struct {
+	RecipientType string
+	RecipientID   string
+	Type          string
+	Payload       map[string]any
+}
+
+func readOutboxRows(t *testing.T, pool *pgxpool.Pool) []outboxRow {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), `
+SELECT recipient_type, recipient_id, type, payload::text
+FROM notifications_outbox
+ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query notifications_outbox: %v", err)
+	}
+	defer rows.Close()
+	var out []outboxRow
+	for rows.Next() {
+		var r outboxRow
+		var raw string
+		if err := rows.Scan(&r.RecipientType, &r.RecipientID, &r.Type, &raw); err != nil {
+			t.Fatalf("scan outbox row: %v", err)
+		}
+		if err := json.Unmarshal([]byte(raw), &r.Payload); err != nil {
+			t.Fatalf("unmarshal outbox payload %q: %v", raw, err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate outbox rows: %v", err)
+	}
+	return out
+}
+
+func attachOffer(t *testing.T, pool *pgxpool.Pool, orderID, riderID, status string) string {
+	t.Helper()
+	var offerID string
+	if err := pool.QueryRow(context.Background(), `
+INSERT INTO offers (order_id, rider_id, status, expires_at)
+VALUES ($1, $2, $3, now() + interval '30 seconds')
+RETURNING id`, orderID, riderID, status).Scan(&offerID); err != nil {
+		t.Fatalf("insert offer (%s): %v", status, err)
+	}
+	return offerID
+}
+
+func TestStore_CancelOrder_AllStagesAndOutbox(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("customer cancel at PLACED writes zero outbox rows", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelPlacedCity")
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order := createPlacedOrder(t, svc, actors, "cp-1")
+		cancelled, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorCustomer,
+			ActorID: actors.customerID,
+		})
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if cancelled.Status != types.StatusCancelled || cancelled.CancelledAt == nil {
+			t.Fatalf("unexpected cancelled order: status=%s cancelled_at=%v", cancelled.Status, cancelled.CancelledAt)
+		}
+		if cancelled.CancelReason == nil || *cancelled.CancelReason != types.CancelCustomerRequest {
+			t.Fatalf("cancel_reason = %v, want CUSTOMER_REQUEST", cancelled.CancelReason)
+		}
+		if outbox := readOutboxRows(t, pool); len(outbox) != 0 {
+			t.Fatalf("outbox rows = %d, want 0 (%#v)", len(outbox), outbox)
+		}
+	})
+
+	t.Run("customer cancel at ACCEPTED writes restaurant and refund rows", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelAcceptedCity")
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order := createPlacedOrder(t, svc, actors, "ca-1")
+		if _, err := store.TransitionStatus(ctx, TransitionParams{OrderID: order.ID, From: types.StatusPlaced, To: types.StatusAccepted}); err != nil {
+			t.Fatalf("accept order: %v", err)
+		}
+		cancelled, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorCustomer,
+			ActorID: actors.customerID,
+		})
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if cancelled.CancelReason == nil || *cancelled.CancelReason != types.CancelCustomerRequest {
+			t.Fatalf("cancel_reason = %v, want CUSTOMER_REQUEST", cancelled.CancelReason)
+		}
+		outbox := readOutboxRows(t, pool)
+		if len(outbox) != 2 {
+			t.Fatalf("outbox rows = %d, want 2 (%#v)", len(outbox), outbox)
+		}
+		if outbox[0].Type != "RESTAURANT_ORDER_CANCELLED" || outbox[0].RecipientType != "restaurant" || outbox[0].RecipientID != actors.restaurantID {
+			t.Fatalf("outbox[0] = %#v, want RESTAURANT_ORDER_CANCELLED for restaurant", outbox[0])
+		}
+		if outbox[0].Payload["order_id"] != order.ID || outbox[0].Payload["cancel_reason"] != "CUSTOMER_REQUEST" {
+			t.Fatalf("outbox[0] payload = %#v", outbox[0].Payload)
+		}
+		if outbox[1].Type != "CUSTOMER_REFUND_REQUESTED" || outbox[1].RecipientType != "customer" || outbox[1].RecipientID != actors.customerID {
+			t.Fatalf("outbox[1] = %#v, want CUSTOMER_REFUND_REQUESTED for customer", outbox[1])
+		}
+		if outbox[1].Payload["order_id"] != order.ID || outbox[1].Payload["cancel_reason"] != "CUSTOMER_REQUEST" || outbox[1].Payload["amount"] != "120.00" {
+			t.Fatalf("outbox[1] payload = %#v", outbox[1].Payload)
+		}
+	})
+
+	t.Run("admin cancel at READY with active offer revokes offer and writes 2 outbox rows", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelReadyOfferCity")
+		riderID := seedRider(t, pool, actors.cityID)
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order := createPlacedOrder(t, svc, actors, "cro-1")
+		if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'READY', accepted_at = now(), ready_at = now() WHERE id = $1`, order.ID); err != nil {
+			t.Fatalf("set READY: %v", err)
+		}
+		offerID := attachOffer(t, pool, order.ID, riderID, "OFFERED")
+
+		cancelled, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorAdmin,
+			ActorID: "00000000-0000-0000-0000-000000000001",
+		})
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if cancelled.CancelReason == nil || *cancelled.CancelReason != types.CancelAdminRequest {
+			t.Fatalf("cancel_reason = %v, want ADMIN_REQUEST", cancelled.CancelReason)
+		}
+
+		var offerStatus string
+		var revokeReason *string
+		var endedAt *time.Time
+		if err := pool.QueryRow(ctx, `SELECT status, revoke_reason, ended_at FROM offers WHERE id = $1`, offerID).Scan(&offerStatus, &revokeReason, &endedAt); err != nil {
+			t.Fatalf("query offer: %v", err)
+		}
+		if offerStatus != "REVOKED" || revokeReason == nil || *revokeReason != "ORDER_CANCELLED" || endedAt == nil {
+			t.Fatalf("offer = (%s, %v, %v), want (REVOKED, ORDER_CANCELLED, non-nil)", offerStatus, revokeReason, endedAt)
+		}
+		outbox := readOutboxRows(t, pool)
+		if len(outbox) != 2 {
+			t.Fatalf("outbox rows = %d, want 2 (%#v)", len(outbox), outbox)
+		}
+		if outbox[0].Payload["cancel_reason"] != "ADMIN_REQUEST" || outbox[1].Payload["cancel_reason"] != "ADMIN_REQUEST" {
+			t.Fatalf("unexpected cancel_reason in outbox: %#v", outbox)
+		}
+	})
+
+	t.Run("customer cancel at READY with active assignment revokes assignment and writes 3 outbox rows", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelReadyAssignCity")
+		riderID := seedRider(t, pool, actors.cityID)
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order, aid := makeReadyAssignedOrder(t, pool, svc, actors, riderID, "cra-1")
+		cancelled, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorCustomer,
+			ActorID: actors.customerID,
+		})
+		if err != nil {
+			t.Fatalf("CancelOrder: %v", err)
+		}
+		if cancelled.ActiveAssignmentID != nil {
+			t.Fatalf("active_assignment_id = %v, want nil", *cancelled.ActiveAssignmentID)
+		}
+
+		var assignStatus string
+		var endedAt *time.Time
+		if err := pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &endedAt); err != nil {
+			t.Fatalf("query assignment: %v", err)
+		}
+		if assignStatus != "REVOKED" || endedAt == nil {
+			t.Fatalf("assignment = (%s, %v), want (REVOKED, non-nil)", assignStatus, endedAt)
+		}
+
+		outbox := readOutboxRows(t, pool)
+		if len(outbox) != 3 {
+			t.Fatalf("outbox rows = %d, want 3 (%#v)", len(outbox), outbox)
+		}
+		if outbox[2].Type != "RIDER_ORDER_REVOKED" || outbox[2].RecipientType != "rider" || outbox[2].RecipientID != riderID {
+			t.Fatalf("outbox[2] = %#v, want RIDER_ORDER_REVOKED for rider %s", outbox[2], riderID)
+		}
+		if outbox[2].Payload["order_id"] != order.ID || outbox[2].Payload["assignment_id"] != aid || outbox[2].Payload["fencing_token"] != float64(1) || outbox[2].Payload["cancel_reason"] != "CUSTOMER_REQUEST" {
+			t.Fatalf("outbox[2] payload = %#v", outbox[2].Payload)
+		}
+
+		// Evicted rider's PICKED_UP fails fence.
+		if _, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     riderID,
+			RiderCityID: actors.cityID,
+		}); !errors.Is(err, ErrRiderNotAssigned) {
+			t.Fatalf("evicted rider PICKED_UP err = %v, want ErrRiderNotAssigned", err)
+		}
+	})
+
+	t.Run("outbox failure rolls back cancellation, offer revocation, and assignment revocation", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelRollbackCity")
+		riderID := seedRider(t, pool, actors.cityID)
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order, aid := makeReadyAssignedOrder(t, pool, svc, actors, riderID, "crb-1")
+		offerID := attachOffer(t, pool, order.ID, riderID, "OFFERED")
+
+		if _, err := pool.Exec(ctx, `
+ALTER TABLE notifications_outbox
+ADD CONSTRAINT outbox_reject_rider_revoked CHECK (type <> 'RIDER_ORDER_REVOKED')`); err != nil {
+			t.Fatalf("add outbox check constraint: %v", err)
+		}
+
+		if _, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorCustomer,
+			ActorID: actors.customerID,
+		}); err == nil {
+			t.Fatal("CancelOrder error = nil, want outbox constraint failure")
+		}
+
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID after rollback: %v", err)
+		}
+		if got.Status != types.StatusReady || got.CancelledAt != nil || got.CancelReason != nil {
+			t.Fatalf("order mutated after rollback: %+v", got)
+		}
+		if got.ActiveAssignmentID == nil || *got.ActiveAssignmentID != aid {
+			t.Fatalf("active_assignment_id mutated after rollback: %v", got.ActiveAssignmentID)
+		}
+
+		var offerStatus, assignStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM offers WHERE id = $1`, offerID).Scan(&offerStatus); err != nil {
+			t.Fatalf("query offer: %v", err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT status FROM assignments WHERE id = $1`, aid).Scan(&assignStatus); err != nil {
+			t.Fatalf("query assignment: %v", err)
+		}
+		if offerStatus != "OFFERED" || assignStatus != "ACTIVE" {
+			t.Fatalf("offer=%s assign=%s after rollback, want OFFERED and ACTIVE", offerStatus, assignStatus)
+		}
+		if outbox := readOutboxRows(t, pool); len(outbox) != 0 {
+			t.Fatalf("outbox rows after rollback = %d, want 0", len(outbox))
+		}
+	})
+}
+
+func TestStore_CancelOrder_FailureCases(t *testing.T) {
+	pool := newMigratedPool(t)
+	actors := seedActors(t, pool, "CancelFailCity")
+	store := NewStore(pool)
+	svc := NewService(store)
+	ctx := context.Background()
+
+	var otherCustID string
+	if err := pool.QueryRow(ctx, `INSERT INTO customers (city_id, name) VALUES ($1, 'other-cust') RETURNING id`, actors.cityID).Scan(&otherCustID); err != nil {
+		t.Fatalf("seed other customer: %v", err)
+	}
+
+	t.Run("disallowed actors return ErrForbidden", func(t *testing.T) {
+		order := createPlacedOrder(t, svc, actors, "cf-actor")
+		for _, actor := range []ActorKind{ActorRestaurant, ActorRider, ActorSystem, ActorKind("bogus")} {
+			_, err := store.CancelOrder(ctx, CancelOrderParams{
+				OrderID: order.ID,
+				Actor:   actor,
+				ActorID: actors.customerID,
+			})
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("actor=%s err = %v, want ErrForbidden", actor, err)
+			}
+		}
+	})
+
+	t.Run("unknown order returns ErrOrderNotFound", func(t *testing.T) {
+		_, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: "99999999-9999-4999-8999-999999999999",
+			Actor:   ActorAdmin,
+			ActorID: "00000000-0000-0000-0000-000000000001",
+		})
+		if !errors.Is(err, ErrOrderNotFound) {
+			t.Fatalf("err = %v, want ErrOrderNotFound", err)
+		}
+	})
+
+	t.Run("non-owner customer forbidden even on DELIVERED order", func(t *testing.T) {
+		order := createPlacedOrder(t, svc, actors, "cf-other-cust")
+		if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'DELIVERED', delivered_at = now() WHERE id = $1`, order.ID); err != nil {
+			t.Fatalf("set DELIVERED: %v", err)
+		}
+		_, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorCustomer,
+			ActorID: otherCustID,
+		})
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("err = %v, want ErrForbidden", err)
+		}
+	})
+
+	t.Run("admin cannot cancel PLACED order", func(t *testing.T) {
+		order := createPlacedOrder(t, svc, actors, "cf-admin-placed")
+		_, err := store.CancelOrder(ctx, CancelOrderParams{
+			OrderID: order.ID,
+			Actor:   ActorAdmin,
+			ActorID: "00000000-0000-0000-0000-000000000001",
+		})
+		if !errors.Is(err, ErrIllegalTransition) {
+			t.Fatalf("err = %v, want ErrIllegalTransition", err)
+		}
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if got.Status != types.StatusPlaced {
+			t.Fatalf("status = %s, want PLACED", got.Status)
+		}
+	})
+
+	t.Run("terminal DELIVERED and CANCELLED return ErrIllegalTransition", func(t *testing.T) {
+		for _, status := range []types.OrderStatus{types.StatusDelivered, types.StatusCancelled} {
+			order := createPlacedOrder(t, svc, actors, "cf-term-"+string(status))
+			if _, err := pool.Exec(ctx, `UPDATE orders SET status = $1 WHERE id = $2`, string(status), order.ID); err != nil {
+				t.Fatalf("set %s: %v", status, err)
+			}
+			for _, tc := range []struct {
+				actor ActorKind
+				id    string
+			}{
+				{ActorCustomer, actors.customerID},
+				{ActorAdmin, "00000000-0000-0000-0000-000000000001"},
+			} {
+				_, err := store.CancelOrder(ctx, CancelOrderParams{
+					OrderID: order.ID,
+					Actor:   tc.actor,
+					ActorID: tc.id,
+				})
+				if !errors.Is(err, ErrIllegalTransition) {
+					t.Fatalf("status=%s actor=%s err = %v, want ErrIllegalTransition", status, tc.actor, err)
+				}
+			}
+		}
+	})
+
+	if outbox := readOutboxRows(t, pool); len(outbox) != 0 {
+		t.Fatalf("outbox rows after failed cancels = %d, want 0", len(outbox))
+	}
+}
+
+func TestStore_CancelOrder_ConcurrentRaces(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("customer vs admin cancel produces single winner and single outbox pair", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelVsAdminCity")
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order := createPlacedOrder(t, svc, actors, "cva-1")
+		if _, err := store.TransitionStatus(ctx, TransitionParams{OrderID: order.ID, From: types.StatusPlaced, To: types.StatusAccepted}); err != nil {
+			t.Fatalf("accept order: %v", err)
+		}
+
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[0] = store.CancelOrder(ctx, CancelOrderParams{
+				OrderID: order.ID,
+				Actor:   ActorCustomer,
+				ActorID: actors.customerID,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[1] = store.CancelOrder(ctx, CancelOrderParams{
+				OrderID: order.ID,
+				Actor:   ActorAdmin,
+				ActorID: "00000000-0000-0000-0000-000000000001",
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		var okCount, illegalCount int
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				okCount++
+			case errors.Is(err, ErrIllegalTransition):
+				illegalCount++
+			default:
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if okCount != 1 || illegalCount != 1 {
+			t.Fatalf("okCount=%d illegalCount=%d, want 1 and 1 (errs=%v)", okCount, illegalCount, errs)
+		}
+
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		wantReason := types.CancelCustomerRequest
+		if errs[1] == nil {
+			wantReason = types.CancelAdminRequest
+		}
+		if got.Status != types.StatusCancelled || got.CancelReason == nil || *got.CancelReason != wantReason {
+			t.Fatalf("order = (%s, %v), want (CANCELLED, %s)", got.Status, got.CancelReason, wantReason)
+		}
+		if outbox := readOutboxRows(t, pool); len(outbox) != 2 {
+			t.Fatalf("outbox rows = %d, want 2 (%#v)", len(outbox), outbox)
+		}
+	})
+
+	t.Run("cancel vs rider DELIVERED never deadlocks and preserves consistency", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelVsDeliverCity")
+		riderID := seedRider(t, pool, actors.cityID)
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order, aid := makeReadyAssignedOrder(t, pool, svc, actors, riderID, "cvd-1")
+		if _, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     riderID,
+			RiderCityID: actors.cityID,
+		}); err != nil {
+			t.Fatalf("PICKED_UP: %v", err)
+		}
+
+		start := make(chan struct{})
+		var cancelErr, deliverErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, cancelErr = store.CancelOrder(ctx, CancelOrderParams{
+				OrderID: order.ID,
+				Actor:   ActorCustomer,
+				ActorID: actors.customerID,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, deliverErr = store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusPickedUp,
+				To:          types.StatusDelivered,
+				RiderID:     riderID,
+				RiderCityID: actors.cityID,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		var assignStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM assignments WHERE id = $1`, aid).Scan(&assignStatus); err != nil {
+			t.Fatalf("query assignment: %v", err)
+		}
+		outbox := readOutboxRows(t, pool)
+
+		switch {
+		case cancelErr == nil:
+			if !errors.Is(deliverErr, ErrRiderNotAssigned) {
+				t.Fatalf("cancel won so deliverErr = %v, want ErrRiderNotAssigned", deliverErr)
+			}
+			if got.Status != types.StatusCancelled || assignStatus != "REVOKED" || len(outbox) != 3 {
+				t.Fatalf("cancel won: order=%s assign=%s outbox=%d", got.Status, assignStatus, len(outbox))
+			}
+		case deliverErr == nil:
+			if !errors.Is(cancelErr, ErrIllegalTransition) {
+				t.Fatalf("deliver won so cancelErr = %v, want ErrIllegalTransition", cancelErr)
+			}
+			if got.Status != types.StatusDelivered || assignStatus != "COMPLETED" || len(outbox) != 0 {
+				t.Fatalf("deliver won: order=%s assign=%s outbox=%d", got.Status, assignStatus, len(outbox))
+			}
+		default:
+			t.Fatalf("neither won: cancelErr=%v deliverErr=%v", cancelErr, deliverErr)
+		}
+	})
+
+	t.Run("cancel at PLACED vs payment ACCEPTED sees consistent compensation", func(t *testing.T) {
+		pool := newMigratedPool(t)
+		actors := seedActors(t, pool, "CancelVsAcceptCity")
+		store := NewStore(pool)
+		svc := NewService(store)
+
+		order := createPlacedOrder(t, svc, actors, "cva-placed")
+		start := make(chan struct{})
+		var cancelErr, acceptErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, cancelErr = store.CancelOrder(ctx, CancelOrderParams{
+				OrderID: order.ID,
+				Actor:   ActorCustomer,
+				ActorID: actors.customerID,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, acceptErr = store.TransitionStatus(ctx, TransitionParams{
+				OrderID: order.ID,
+				From:    types.StatusPlaced,
+				To:      types.StatusAccepted,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if cancelErr != nil {
+			t.Fatalf("cancelErr = %v, want nil (customer can cancel both PLACED and ACCEPTED)", cancelErr)
+		}
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if got.Status != types.StatusCancelled {
+			t.Fatalf("status = %s, want CANCELLED", got.Status)
+		}
+		outbox := readOutboxRows(t, pool)
+		if acceptErr == nil {
+			// Accept committed first, so cancel must have seen ACCEPTED and written compensation.
+			if len(outbox) != 2 {
+				t.Fatalf("accept won before cancel so outbox rows = %d, want 2", len(outbox))
+			}
+		} else {
+			// Cancel committed first, so accept must have failed and zero outbox rows exist.
+			if !errors.Is(acceptErr, ErrIllegalTransition) {
+				t.Fatalf("cancel won so acceptErr = %v, want ErrIllegalTransition", acceptErr)
+			}
+			if len(outbox) != 0 {
+				t.Fatalf("cancel won before accept so outbox rows = %d, want 0", len(outbox))
 			}
 		}
 	})

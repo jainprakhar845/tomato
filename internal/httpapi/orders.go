@@ -70,6 +70,7 @@ type orderResponse struct {
 	CustomerID     string     `json:"customer_id"`
 	IdempotencyKey string     `json:"idempotency_key"`
 	Status         string     `json:"status"`
+	CancelReason   *string    `json:"cancel_reason,omitempty"`
 	Total          float64    `json:"total"`
 	RiderID        *string    `json:"rider_id,omitempty"`
 	DeliveryLat    float64    `json:"delivery_lat"`
@@ -86,6 +87,11 @@ type orderResponse struct {
 }
 
 func toOrderResponse(o types.Order) orderResponse {
+	var cancelReason *string
+	if o.CancelReason != nil {
+		s := string(*o.CancelReason)
+		cancelReason = &s
+	}
 	return orderResponse{
 		ID:             o.ID,
 		CityID:         o.CityID,
@@ -93,6 +99,7 @@ func toOrderResponse(o types.Order) orderResponse {
 		CustomerID:     o.CustomerID,
 		IdempotencyKey: o.IdempotencyKey,
 		Status:         string(o.Status),
+		CancelReason:   cancelReason,
 		Total:          o.Total,
 		RiderID:        o.AssignedRiderID,
 		DeliveryLat:    o.DeliveryLat,
@@ -287,8 +294,19 @@ func (h *ordersHandler) updateStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, toOrderResponse(order))
+	case types.StatusCancelled:
+		if actor != orders.ActorCustomer && actor != orders.ActorAdmin {
+			writeError(w, http.StatusForbidden, CodeForbidden, "only the customer or admin can cancel an order")
+			return
+		}
+		order, err := h.svc.CancelOrder(r.Context(), orderID, actor, strings.ToLower(principal.ID))
+		if err != nil {
+			writeOrderError(w, err)
+			return
+		}
+		// T19 will publish status event; T20 will remove the order from orders_of:.
+		writeJSON(w, http.StatusOK, toOrderResponse(order))
 	default:
-		// T16 adds customer/admin CANCELLED.
 		writeError(w, http.StatusConflict, CodeIllegalTransition, "transition to "+string(target)+" is not allowed")
 	}
 }

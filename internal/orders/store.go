@@ -4,6 +4,7 @@ package orders
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -446,6 +447,227 @@ WHERE id = $1 AND order_id = $2 AND rider_id = $3 AND status = 'ACTIVE'`,
 		return types.Order{}, err
 	}
 	return updated, nil
+}
+
+// CancelOrderParams holds validated arguments for Store.CancelOrder.
+type CancelOrderParams struct {
+	OrderID string
+	Actor   ActorKind
+	ActorID string
+}
+
+// CancelOrder cancels an order in one transaction following the global lock
+// order (order -> offer -> assignment; docs/PLAN.md §8.1, §8.6) and applies the
+// compensation effects from §4.2:
+//
+//   - PLACED: order becomes CANCELLED with CUSTOMER_REQUEST; no outbox rows.
+//   - ACCEPTED: order becomes CANCELLED; writes RESTAURANT_ORDER_CANCELLED and
+//     CUSTOMER_REFUND_REQUESTED outbox rows.
+//   - READY: as ACCEPTED, plus revokes any OFFERED offer (ORDER_CANCELLED) and
+//     any ACTIVE assignment (writing RIDER_ORDER_REVOKED when assigned).
+//   - PICKED_UP: as ACCEPTED, plus revokes the ACTIVE assignment and writes
+//     RIDER_ORDER_REVOKED.
+//
+// Ownership for ActorCustomer is checked before status so another customer
+// receives ErrForbidden without learning the order's state.
+//
+// AMBIGUITY: A12 (admin cancellation; see docs/ambiguous-not-focused.md).
+// OUT-OF-BRIEF: A2 (cancellation compensation outbox; see docs/ambiguous-not-focused.md).
+func (s *Store) CancelOrder(ctx context.Context, params CancelOrderParams) (types.Order, error) {
+	var trigger Trigger
+	switch params.Actor {
+	case ActorCustomer:
+		trigger = TriggerCustomerCancel
+	case ActorAdmin:
+		trigger = TriggerAdminCancel
+	default:
+		return types.Order{}, ErrForbidden
+	}
+
+	var updated types.Order
+	err := postgres.RunInTx(ctx, s.pool, func(tx pgx.Tx) error {
+		// 1. Lock the order row first (global lock order: order -> offer -> assignment).
+		var (
+			restaurantID  string
+			customerID    string
+			currentStatus string
+			orderTotal    string
+		)
+		if err := tx.QueryRow(ctx, `
+SELECT restaurant_id, customer_id, status, total::text
+FROM orders
+WHERE id = $1
+FOR UPDATE`, params.OrderID).Scan(&restaurantID, &customerID, &currentStatus, &orderTotal); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: %s", ErrOrderNotFound, params.OrderID)
+			}
+			return fmt.Errorf("orders: lock order %s: %w", params.OrderID, err)
+		}
+
+		if params.Actor == ActorCustomer && customerID != params.ActorID {
+			return ErrForbidden
+		}
+
+		fromStatus := types.OrderStatus(currentStatus)
+		tr, ok := FindTransition(fromStatus, types.StatusCancelled, params.Actor, trigger)
+		if !ok {
+			return fmt.Errorf("%w: cannot cancel order %s in status %s as %s", ErrIllegalTransition, params.OrderID, currentStatus, params.Actor)
+		}
+
+		// Conditional order update to CANCELLED; clears active_assignment_id so
+		// any later rider write fails the assignment-join fence.
+		order, err := scanOrder(tx.QueryRow(ctx, `
+UPDATE orders
+SET status = $1,
+    cancel_reason = $2,
+    cancelled_at = now(),
+    active_assignment_id = NULL,
+    updated_at = now()
+WHERE id = $3 AND status = $4
+RETURNING `+orderColumns,
+			string(types.StatusCancelled),
+			string(tr.CancelReason),
+			params.OrderID,
+			currentStatus,
+		))
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: cannot cancel order %s from %s", ErrIllegalTransition, params.OrderID, currentStatus)
+			}
+			return fmt.Errorf("orders: cancel order %s: %w", params.OrderID, err)
+		}
+
+		// 2. Lock and revoke any active offer (order -> offer).
+		var offerID string
+		err = tx.QueryRow(ctx, `
+SELECT id FROM offers
+WHERE order_id = $1 AND status = 'OFFERED'
+FOR UPDATE`, params.OrderID).Scan(&offerID)
+		switch {
+		case err == nil:
+			tag, updErr := tx.Exec(ctx, `
+UPDATE offers
+SET status = 'REVOKED', revoke_reason = $1, ended_at = now()
+WHERE id = $2 AND status = 'OFFERED'`, string(types.RevokeOrderCancelled), offerID)
+			if updErr != nil {
+				return fmt.Errorf("orders: revoke offer %s for cancelled order %s: %w", offerID, params.OrderID, updErr)
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("orders: revoke offer %s affected %d rows, want 1", offerID, tag.RowsAffected())
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+		default:
+			return fmt.Errorf("orders: lock active offer for order %s: %w", params.OrderID, err)
+		}
+
+		// 3. Lock and revoke any active assignment (order -> offer -> assignment).
+		var (
+			revokedAssignment *struct {
+				id           string
+				riderID      string
+				fencingToken int64
+			}
+			assignID           string
+			assignRiderID      string
+			assignFencingToken int64
+		)
+		err = tx.QueryRow(ctx, `
+SELECT id, rider_id, fencing_token
+FROM assignments
+WHERE order_id = $1 AND status = 'ACTIVE'
+FOR UPDATE`, params.OrderID).Scan(&assignID, &assignRiderID, &assignFencingToken)
+		switch {
+		case err == nil:
+			tag, updErr := tx.Exec(ctx, `
+UPDATE assignments
+SET status = 'REVOKED', ended_at = now()
+WHERE id = $1 AND status = 'ACTIVE'`, assignID)
+			if updErr != nil {
+				return fmt.Errorf("orders: revoke assignment %s for cancelled order %s: %w", assignID, params.OrderID, updErr)
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("orders: revoke assignment %s affected %d rows, want 1", assignID, tag.RowsAffected())
+			}
+			revokedAssignment = &struct {
+				id           string
+				riderID      string
+				fencingToken int64
+			}{
+				id:           assignID,
+				riderID:      assignRiderID,
+				fencingToken: assignFencingToken,
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+		default:
+			return fmt.Errorf("orders: lock active assignment for order %s: %w", params.OrderID, err)
+		}
+
+		// 4. Write compensation outbox rows per §4.2. PLACED cancels have no
+		// compensation because the restaurant was never engaged and no payment
+		// was confirmed.
+		//
+		// OUT-OF-BRIEF: A2 (cancellation compensation outbox; see docs/ambiguous-not-focused.md).
+		if fromStatus != types.StatusPlaced {
+			if err := insertOutbox(ctx, tx, "restaurant", restaurantID, "RESTAURANT_ORDER_CANCELLED", struct {
+				OrderID      string `json:"order_id"`
+				CancelReason string `json:"cancel_reason"`
+			}{
+				OrderID:      params.OrderID,
+				CancelReason: string(tr.CancelReason),
+			}); err != nil {
+				return err
+			}
+
+			if err := insertOutbox(ctx, tx, "customer", customerID, "CUSTOMER_REFUND_REQUESTED", struct {
+				OrderID      string `json:"order_id"`
+				CancelReason string `json:"cancel_reason"`
+				Amount       string `json:"amount"`
+			}{
+				OrderID:      params.OrderID,
+				CancelReason: string(tr.CancelReason),
+				Amount:       orderTotal,
+			}); err != nil {
+				return err
+			}
+
+			if revokedAssignment != nil {
+				if err := insertOutbox(ctx, tx, "rider", revokedAssignment.riderID, "RIDER_ORDER_REVOKED", struct {
+					OrderID      string `json:"order_id"`
+					AssignmentID string `json:"assignment_id"`
+					FencingToken int64  `json:"fencing_token"`
+					CancelReason string `json:"cancel_reason"`
+				}{
+					OrderID:      params.OrderID,
+					AssignmentID: revokedAssignment.id,
+					FencingToken: revokedAssignment.fencingToken,
+					CancelReason: string(tr.CancelReason),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+
+		updated = order
+		return nil
+	})
+	if err != nil {
+		return types.Order{}, err
+	}
+	return updated, nil
+}
+
+func insertOutbox(ctx context.Context, tx pgx.Tx, recipientType, recipientID, eventType string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("orders: marshal %s outbox payload: %w", eventType, err)
+	}
+	if _, err := tx.Exec(ctx, `
+INSERT INTO notifications_outbox (recipient_type, recipient_id, type, payload)
+VALUES ($1, $2, $3, $4::jsonb)`,
+		recipientType, recipientID, eventType, string(raw)); err != nil {
+		return fmt.Errorf("orders: insert %s outbox row: %w", eventType, err)
+	}
+	return nil
 }
 
 // GetByID loads one order by id along with its actively assigned rider id (if

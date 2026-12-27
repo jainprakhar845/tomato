@@ -193,6 +193,7 @@ type orderStore interface {
 	TransitionStatus(ctx context.Context, params TransitionParams) (types.Order, error)
 	MarkReady(ctx context.Context, orderID, restaurantID string) (types.Order, error)
 	RiderTransition(ctx context.Context, params RiderTransitionParams) (types.Order, error)
+	CancelOrder(ctx context.Context, params CancelOrderParams) (types.Order, error)
 }
 
 // Service owns the order state machine and order workflows. T05 defines the
@@ -282,6 +283,28 @@ func (s *Service) MarkPickedUp(ctx context.Context, orderID string, actor ActorK
 // active assignment in the same transaction (docs/PLAN.md §4.3, §4.4).
 func (s *Service) MarkDelivered(ctx context.Context, orderID string, actor ActorKind, riderID, riderCityID string) (types.Order, error) {
 	return s.transitionByRider(ctx, orderID, types.StatusPickedUp, types.StatusDelivered, TriggerRiderDeliver, actor, riderID, riderCityID)
+}
+
+// CancelOrder lets the owning customer (at PLACED, ACCEPTED, READY, or
+// PICKED_UP) or an admin (at ACCEPTED, READY, or PICKED_UP) cancel an order
+// atomically with offer/assignment revocation and compensation outbox rows
+// (docs/PLAN.md §4.1, §4.2, §8.6).
+//
+// Ownership and transition checks run inside Store.CancelOrder under the
+// orders FOR UPDATE lock so concurrent transitions and cancellations see a
+// consistent state without leaking status to unauthorized callers.
+//
+// AMBIGUITY: A12 (admin cancellation; see docs/ambiguous-not-focused.md).
+// OUT-OF-BRIEF: A2 (cancellation compensation outbox; see docs/ambiguous-not-focused.md).
+func (s *Service) CancelOrder(ctx context.Context, orderID string, actor ActorKind, actorID string) (types.Order, error) {
+	if actor != ActorCustomer && actor != ActorAdmin {
+		return types.Order{}, ErrForbidden
+	}
+	return s.store.CancelOrder(ctx, CancelOrderParams{
+		OrderID: orderID,
+		Actor:   actor,
+		ActorID: actorID,
+	})
 }
 
 func (s *Service) transitionByRider(
