@@ -129,6 +129,7 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 
 	clk := clock.System{}
 	enqueuer := redis.NewDispatchEnqueuer(client)
+	riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
 	offerSvc := dispatch.NewOfferService(dispatch.NewOfferStore(pool)).
 		WithOfferTTL(cfg.OfferTTL).
 		WithDBLeaseFallback(cfg.AssignmentDBLeaseFallback).
@@ -149,7 +150,8 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 			offerSvc,
 		).
 			WithWorkerCount(workerCount).
-			WithRadii(cfg.DispatchRadiusKm, cfg.DispatchRadiusMaxKm)
+			WithRadii(cfg.DispatchRadiusKm, cfg.DispatchRadiusMaxKm).
+			WithCooldown(cfg.OfferRetryCooldown)
 
 		ensureCtx, cancel := context.WithTimeout(ctx, startupTimeout)
 		err := worker.EnsureGroup(ensureCtx)
@@ -176,7 +178,6 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 			WithTolerance(cfg.WebhookTolerance).
 			WithClock(clk)
 		router.RegisterPayments(paymentSvc)
-		riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
 		riderSvc := riders.NewService(riders.NewStore(pool), riderLocations).
 			WithClock(clk)
 		router.RegisterRiders(riderSvc)
@@ -216,6 +217,20 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		go func() {
 			defer sweepWG.Done()
 			outboxSweeper.Run(sweepCtx)
+		}()
+		offlineSweeper := dispatch.NewOfflineSweeper(pool, riderLocations).
+			WithInterval(5 * cfg.SweepInterval)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			offlineSweeper.Run(sweepCtx)
+		}()
+		offerExpirySweeper := dispatch.NewOfferExpirySweeper(pool, enqueuer).
+			WithInterval(cfg.SweepInterval)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			offerExpirySweeper.Run(sweepCtx)
 		}()
 		sweepWG.Add(1)
 		go func() {

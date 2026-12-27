@@ -106,8 +106,8 @@ func TestMigrate_FirstRunAppliesSecondIsNoOp(t *testing.T) {
 	if err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
 		t.Fatalf("first Migrate() error = %v", err)
 	}
-	if got := countRows(t, pool, "SELECT count(*) FROM schema_migrations"); got != 4 {
-		t.Fatalf("schema_migrations rows after first run = %d, want 4", got)
+	if got := countRows(t, pool, "SELECT count(*) FROM schema_migrations"); got != 5 {
+		t.Fatalf("schema_migrations rows after first run = %d, want 5", got)
 	}
 	if got := snapshotMigrations(t, pool); !strings.Contains(got, "1|0001_core.sql") ||
 		!strings.Contains(got, "2|0002_offers_assignments.sql") ||
@@ -163,8 +163,8 @@ func TestMigrate_FirstRunAppliesSecondIsNoOp(t *testing.T) {
 	if after := snapshotMigrations(t, pool); after != before {
 		t.Fatalf("second Migrate() changed schema_migrations:\nbefore=%q\nafter=%q", before, after)
 	}
-	if got := countRows(t, pool, "SELECT count(*) FROM schema_migrations"); got != 4 {
-		t.Fatalf("schema_migrations rows after second run = %d, want 4", got)
+	if got := countRows(t, pool, "SELECT count(*) FROM schema_migrations"); got != 5 {
+		t.Fatalf("schema_migrations rows after second run = %d, want 5", got)
 	}
 }
 
@@ -191,8 +191,8 @@ func TestMigrate_ConcurrentStartersBothSucceed(t *testing.T) {
 			t.Errorf("concurrent Migrate() error = %v", err)
 		}
 	}
-	if got := countRows(t, poolA, "SELECT count(*) FROM schema_migrations"); got != 4 {
-		t.Fatalf("schema_migrations rows = %d, want 4", got)
+	if got := countRows(t, poolA, "SELECT count(*) FROM schema_migrations"); got != 5 {
+		t.Fatalf("schema_migrations rows = %d, want 5", got)
 	}
 	if got := countRows(t, poolB, "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'orders'"); got != 1 {
 		t.Fatalf("orders table count = %d, want 1", got)

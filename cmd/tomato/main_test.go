@@ -117,8 +117,8 @@ func TestRun_ServeReadyAppliesMigrationsIdempotently(t *testing.T) {
 		if !strings.Contains(stdout.String(), "tomato: ready") {
 			t.Fatalf("start %d: stdout = %q, want a ready message", start, stdout.String())
 		}
-		if got := countMigrations(t, os.Getenv("DATABASE_URL")); got != 4 {
-			t.Fatalf("start %d: schema_migrations rows = %d, want 4", start, got)
+		if got := countMigrations(t, os.Getenv("DATABASE_URL")); got != 5 {
+			t.Fatalf("start %d: schema_migrations rows = %d, want 5", start, got)
 		}
 	}
 }
@@ -294,8 +294,8 @@ func TestStartup_TwoConcurrentInstancesBothSucceed(t *testing.T) {
 			t.Errorf("concurrent startup error = %v", err)
 		}
 	}
-	if got := countMigrations(t, dsn); got != 4 {
-		t.Fatalf("schema_migrations rows = %d, want 4", got)
+	if got := countMigrations(t, dsn); got != 5 {
+		t.Fatalf("schema_migrations rows = %d, want 5", got)
 	}
 }
 

@@ -25,6 +25,10 @@ const (
 	DefaultDispatchRadiusKm = 5.0
 	// DefaultDispatchRadiusMaxKm is the maximum candidate search radius (PLAN §14).
 	DefaultDispatchRadiusMaxKm = 10.0
+	// DefaultOfferRetryCooldown is the cooldown before re-offering an order to
+	// a rider whose latest ended offer expired or whose latest ended assignment
+	// was revoked (PLAN §8.5, §14).
+	DefaultOfferRetryCooldown = 90 * time.Second
 	// DefaultReadBlock bounds how long XREADGROUP blocks waiting for messages so
 	// shutdown stays responsive.
 	DefaultReadBlock = 1 * time.Second
@@ -112,6 +116,78 @@ SET attempt = dispatch_state.attempt + 1,
 	return nil
 }
 
+// LoadCooldownRiders returns rider IDs currently in cooldown for orderID using
+// exactly two queries: one for the order's offer history and one for its
+// assignment history (PLAN §8.3, §8.5).
+//
+// A rider is skipped only when:
+//   - their most recent ended offer for orderID is EXPIRED and ended less than
+//     cooldown ago (a newer REVOKED(CAPACITY) or ACCEPTED offer clears offer
+//     cooldown), or
+//   - their most recent ended assignment for orderID is REVOKED and ended less
+//     than cooldown ago (COMPLETED assignments never trigger cooldown).
+func (s *WorkerStore) LoadCooldownRiders(ctx context.Context, orderID string, cooldown time.Duration) (map[string]struct{}, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("dispatch: worker store pool is nil")
+	}
+	if cooldown <= 0 {
+		return nil, nil
+	}
+
+	secs := cooldown.Seconds()
+	blocked := make(map[string]struct{})
+
+	offerRows, err := s.pool.Query(ctx, `
+SELECT rider_id
+FROM (
+  SELECT DISTINCT ON (rider_id) rider_id, status, ended_at
+  FROM offers
+  WHERE order_id = $1 AND ended_at IS NOT NULL
+  ORDER BY rider_id, ended_at DESC, id DESC
+) latest
+WHERE status = 'EXPIRED'
+  AND ended_at > now() - make_interval(secs => $2)`, orderID, secs)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch: load offer cooldown riders for order %s: %w", orderID, err)
+	}
+	if err := scanNormalizedRiderIDs(offerRows, blocked); err != nil {
+		return nil, fmt.Errorf("dispatch: scan offer cooldown riders for order %s: %w", orderID, err)
+	}
+
+	assignRows, err := s.pool.Query(ctx, `
+SELECT rider_id
+FROM (
+  SELECT DISTINCT ON (rider_id) rider_id, status, ended_at
+  FROM assignments
+  WHERE order_id = $1 AND ended_at IS NOT NULL
+  ORDER BY rider_id, ended_at DESC, id DESC
+) latest
+WHERE status = 'REVOKED'
+  AND ended_at > now() - make_interval(secs => $2)`, orderID, secs)
+	if err != nil {
+		return nil, fmt.Errorf("dispatch: load assignment cooldown riders for order %s: %w", orderID, err)
+	}
+	if err := scanNormalizedRiderIDs(assignRows, blocked); err != nil {
+		return nil, fmt.Errorf("dispatch: scan assignment cooldown riders for order %s: %w", orderID, err)
+	}
+
+	return blocked, nil
+}
+
+func scanNormalizedRiderIDs(rows pgx.Rows, out map[string]struct{}) error {
+	defer rows.Close()
+	for rows.Next() {
+		var rawID string
+		if err := rows.Scan(&rawID); err != nil {
+			return err
+		}
+		if id := strings.ToLower(strings.TrimSpace(rawID)); id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	return rows.Err()
+}
+
 type dispatchQueue interface {
 	EnsureGroup(ctx context.Context, stream, group string) error
 	ReadJobs(ctx context.Context, stream, group, consumer string, count int64, block time.Duration) ([]platformredis.DispatchJob, error)
@@ -122,7 +198,13 @@ type dispatchQueue interface {
 
 type dispatchSnapshotStore interface {
 	LoadDispatchSnapshot(ctx context.Context, orderID string) (OrderDispatchSnapshot, error)
+	LoadCooldownRiders(ctx context.Context, orderID string, cooldown time.Duration) (map[string]struct{}, error)
 	DeferOrder(ctx context.Context, orderID string) error
+}
+
+type jobCooldownState struct {
+	loaded bool
+	riders map[string]struct{}
 }
 
 type offerCreator interface {
@@ -130,11 +212,12 @@ type offerCreator interface {
 }
 
 // Worker consumes dispatch jobs from Redis, validates orders in Postgres,
-// searches nearby fresh riders (5 km then 10 km), and attempts one small
-// CreateOffer transaction per candidate (PLAN §8.3, T13).
+// searches nearby fresh riders (5 km then 10 km) skipping riders in cooldown,
+// and attempts one small CreateOffer transaction per candidate (PLAN §8.3,
+// §8.5, T13, T18).
 //
-// Cooldown filtering and the offer-expiry sweep arrive in T18. The reconciler
-// (scanning dispatch_state.next_attempt_at) and XAUTOCLAIM arrive in T26.
+// The reconciler (scanning dispatch_state.next_attempt_at) and XAUTOCLAIM
+// arrive in T26.
 type Worker struct {
 	queue          dispatchQueue
 	store          dispatchSnapshotStore
@@ -145,12 +228,13 @@ type Worker struct {
 	workerCount    int
 	radiusKm       float64
 	maxRadiusKm    float64
+	cooldown       time.Duration
 	readBlock      time.Duration
 	errorBackoff   time.Duration
 }
 
-// NewWorker returns a Worker configured with default stream, group, radii, and
-// concurrency from PLAN §14.
+// NewWorker returns a Worker configured with default stream, group, radii,
+// cooldown, and concurrency from PLAN §14.
 func NewWorker(queue dispatchQueue, store dispatchSnapshotStore, offers offerCreator) *Worker {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
@@ -166,6 +250,7 @@ func NewWorker(queue dispatchQueue, store dispatchSnapshotStore, offers offerCre
 		workerCount:    DefaultWorkerCount,
 		radiusKm:       DefaultDispatchRadiusKm,
 		maxRadiusKm:    DefaultDispatchRadiusMaxKm,
+		cooldown:       DefaultOfferRetryCooldown,
 		readBlock:      DefaultReadBlock,
 		errorBackoff:   DefaultErrorBackoff,
 	}
@@ -210,6 +295,15 @@ func (w *Worker) WithRadii(radiusKm, maxRadiusKm float64) *Worker {
 	if radiusKm > 0 && maxRadiusKm >= radiusKm {
 		w.radiusKm = radiusKm
 		w.maxRadiusKm = maxRadiusKm
+	}
+	return w
+}
+
+// WithCooldown configures OFFER_RETRY_COOLDOWN_SECONDS. Zero disables cooldown
+// filtering; negative values are ignored.
+func (w *Worker) WithCooldown(d time.Duration) *Worker {
+	if d >= 0 {
+		w.cooldown = d
 	}
 	return w
 }
@@ -331,9 +425,11 @@ func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) 
 		return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
 	}
 
-	// Try the initial radius first using the Postgres-verified city_id.
+	// Try the initial radius first using the Postgres-verified city_id. One
+	// cooldown snapshot is shared across both the 5 km and 10 km searches.
 	tried := make(map[string]struct{})
-	done, err := w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.radiusKm, tried)
+	var cooldown jobCooldownState
+	done, err := w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.radiusKm, tried, &cooldown)
 	if err != nil {
 		return err
 	}
@@ -346,7 +442,7 @@ func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) 
 	// to an empty filtered candidate list. Fall through to maxRadiusKm while
 	// skipping candidates already attempted in the inner radius (A15).
 	if w.maxRadiusKm > w.radiusKm {
-		done, err = w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.maxRadiusKm, tried)
+		done, err = w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.maxRadiusKm, tried, &cooldown)
 		if err != nil {
 			return err
 		}
@@ -363,10 +459,11 @@ func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) 
 	return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
 }
 
-// tryRadius searches one radius, keeps fresh candidates (cooldown arrives in
-// T18), and tries CreateOffer per candidate in nearest-first order. It returns
+// tryRadius searches one radius, removes riders in cooldown (using a single
+// per-job snapshot loaded at most once across both radii) and stale riders,
+// and tries CreateOffer per candidate in nearest-first order. It returns
 // done=true when the job is resolved (offer created or job-stop error).
-func (w *Worker) tryRadius(ctx context.Context, orderID, cityID string, lat, lng, radiusKm float64, tried map[string]struct{}) (done bool, err error) {
+func (w *Worker) tryRadius(ctx context.Context, orderID, cityID string, lat, lng, radiusKm float64, tried map[string]struct{}, cooldown *jobCooldownState) (done bool, err error) {
 	candidates, err := w.queue.SearchNearbyRiders(ctx, cityID, lat, lng, radiusKm)
 	if err != nil {
 		return false, err
@@ -386,7 +483,30 @@ func (w *Worker) tryRadius(ctx context.Context, orderID, cityID string, lat, lng
 		return false, nil
 	}
 
-	fresh, err := w.queue.FilterFreshRiders(ctx, untried)
+	if !cooldown.loaded {
+		if w.cooldown > 0 {
+			riders, err := w.store.LoadCooldownRiders(ctx, orderID, w.cooldown)
+			if err != nil {
+				return false, err
+			}
+			cooldown.riders = riders
+		}
+		cooldown.loaded = true
+	}
+
+	eligible := make([]string, 0, len(untried))
+	for _, id := range untried {
+		if _, blocked := cooldown.riders[id]; blocked {
+			tried[id] = struct{}{}
+			continue
+		}
+		eligible = append(eligible, id)
+	}
+	if len(eligible) == 0 {
+		return false, nil
+	}
+
+	fresh, err := w.queue.FilterFreshRiders(ctx, eligible)
 	if err != nil {
 		return false, err
 	}

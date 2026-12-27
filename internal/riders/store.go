@@ -33,14 +33,21 @@ func (s *Store) MarkOnline(ctx context.Context, riderID, cityID string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("riders: store is not configured")
 	}
-	tag, err := s.pool.Exec(ctx, `
-UPDATE riders
-SET is_online = true, online_epoch = online_epoch + 1
-WHERE id = $1 AND city_id = $2`, riderID, cityID)
-	if err != nil {
+	var updated int
+	if err := s.pool.QueryRow(ctx, `
+WITH updated AS (
+  UPDATE riders
+  SET is_online = true, online_epoch = online_epoch + 1
+  WHERE id = $1 AND city_id = $2
+  RETURNING id
+), cleared AS (
+  DELETE FROM rider_geo_cleanup
+  WHERE rider_id IN (SELECT id FROM updated)
+)
+SELECT count(*) FROM updated`, riderID, cityID).Scan(&updated); err != nil {
 		return fmt.Errorf("riders: mark rider %s online: %w", riderID, err)
 	}
-	if tag.RowsAffected() != 1 {
+	if updated != 1 {
 		return fmt.Errorf("%w: rider %s in city %s", ErrRiderNotFound, riderID, cityID)
 	}
 	return nil

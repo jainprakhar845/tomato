@@ -281,3 +281,103 @@ func TestRiderLocationStore_RecordPing_Failures(t *testing.T) {
 		t.Fatalf("unreachable Redis RecordPing error = %v, want connection error", err)
 	}
 }
+
+func TestRiderLocationStore_FindMissingPingsAndRemoveFromGeo(t *testing.T) {
+	client := testutil.Redis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	cityA := "missing-city-a-" + suffix
+	cityB := "missing-city-b-" + suffix
+	riders := make([]string, 5)
+	for i := range riders {
+		riders[i] = fmt.Sprintf("missing-rider-%s-%d", suffix, i)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		keys := []string{redis.GeoRidersKey(cityA), redis.GeoRidersKey(cityB)}
+		for _, id := range riders {
+			keys = append(keys, redis.PingKey(id), redis.PosKey(id))
+		}
+		_ = client.Del(cleanupCtx, keys...).Err()
+	})
+
+	store := redis.NewRiderLocationStore(client).WithPingTTL(30 * time.Second)
+
+	// Empty input is a no-op.
+	missing, err := store.FindMissingPings(ctx, nil, 2)
+	if err != nil {
+		t.Fatalf("FindMissingPings(nil): %v", err)
+	}
+	if len(missing) != 0 {
+		t.Fatalf("FindMissingPings(nil) = %v, want empty", missing)
+	}
+
+	// Riders 0, 2, 4 have live pings; riders 1, 3 are missing.
+	now := time.Now().UTC()
+	for _, idx := range []int{0, 2, 4} {
+		if _, err := store.RecordPing(ctx, cityA, riders[idx], 12.97, 77.59, now); err != nil {
+			t.Fatalf("RecordPing rider %d: %v", idx, err)
+		}
+	}
+	// Put rider 2 in cityB as well to verify RemoveFromGeo is city-scoped.
+	if _, err := store.RecordPing(ctx, cityB, riders[2], 12.97, 77.59, now); err != nil {
+		t.Fatalf("RecordPing cityB rider 2: %v", err)
+	}
+
+	// Use batchSize=2 to span 3 pipeline batches.
+	missing, err = store.FindMissingPings(ctx, riders, 2)
+	if err != nil {
+		t.Fatalf("FindMissingPings: %v", err)
+	}
+	want := []string{riders[1], riders[3]}
+	if len(missing) != len(want) || missing[0] != want[0] || missing[1] != want[1] {
+		t.Fatalf("FindMissingPings = %v, want %v", missing, want)
+	}
+
+	// RemoveFromGeo removes only rider 2 from cityA and preserves pos: and cityB.
+	if err := store.RemoveFromGeo(ctx, cityA, riders[2]); err != nil {
+		t.Fatalf("RemoveFromGeo: %v", err)
+	}
+	if err := client.ZScore(ctx, redis.GeoRidersKey(cityA), riders[2]).Err(); !errors.Is(err, goredis.Nil) {
+		t.Fatalf("rider 2 still in cityA GEO set: err=%v", err)
+	}
+	if err := client.ZScore(ctx, redis.GeoRidersKey(cityA), riders[0]).Err(); err != nil {
+		t.Fatalf("rider 0 unexpectedly removed from cityA GEO set: %v", err)
+	}
+	if err := client.ZScore(ctx, redis.GeoRidersKey(cityB), riders[2]).Err(); err != nil {
+		t.Fatalf("rider 2 unexpectedly removed from cityB GEO set: %v", err)
+	}
+	if exists := client.Exists(ctx, redis.PosKey(riders[2])).Val(); exists != 1 {
+		t.Fatalf("pos key count after RemoveFromGeo = %d, want 1", exists)
+	}
+
+	// Failure cases.
+	var nilStore *redis.RiderLocationStore
+	if _, err := nilStore.FindMissingPings(ctx, riders, 2); err == nil {
+		t.Fatal("nil store FindMissingPings error = nil, want error")
+	}
+	if err := nilStore.RemoveFromGeo(ctx, cityA, riders[0]); err == nil {
+		t.Fatal("nil store RemoveFromGeo error = nil, want error")
+	}
+	if _, err := store.FindMissingPings(ctx, []string{"  "}, 2); err == nil {
+		t.Fatal("FindMissingPings blank rider error = nil, want error")
+	}
+	if err := store.RemoveFromGeo(ctx, "", riders[0]); err == nil {
+		t.Fatal("RemoveFromGeo empty city error = nil, want error")
+	}
+	if err := store.RemoveFromGeo(ctx, cityA, ""); err == nil {
+		t.Fatal("RemoveFromGeo empty rider error = nil, want error")
+	}
+
+	unreachable := redis.NewClient("127.0.0.1:1")
+	defer unreachable.Close()
+	if _, err := redis.NewRiderLocationStore(unreachable).FindMissingPings(ctx, riders, 2); err == nil {
+		t.Fatal("unreachable Redis FindMissingPings error = nil, want error")
+	}
+	if err := redis.NewRiderLocationStore(unreachable).RemoveFromGeo(ctx, cityA, riders[0]); err == nil {
+		t.Fatal("unreachable Redis RemoveFromGeo error = nil, want error")
+	}
+}

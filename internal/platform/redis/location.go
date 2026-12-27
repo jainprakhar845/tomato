@@ -16,6 +16,10 @@ import (
 // when RIDER_OFFLINE_SECONDS is not configured (PLAN §6, §14).
 const DefaultRiderPingTTL = 60 * time.Second
 
+// DefaultPingCheckBatchSize bounds how many EXISTS commands are sent per Redis
+// pipeline in FindMissingPings.
+const DefaultPingCheckBatchSize = 500
+
 // maxGeoLatitude is the highest latitude a Redis GEO set can index. The API
 // accepts latitudes up to ±90, so the GEO entry of a rider beyond this limit
 // is clamped; pos: keeps the exact coordinates.
@@ -174,6 +178,95 @@ func (s *RiderLocationStore) UndoPing(ctx context.Context, cityID, riderID strin
 		return fmt.Errorf("redis: remove rider %s position and ping: %w", riderID, err)
 	}
 	return nil
+}
+
+// FindMissingPings checks ping:{rider_id} existence for riderIDs using batched
+// Redis pipelines and returns the subset whose presence key is missing (PLAN
+// §8.7). Any Redis error aborts the check rather than reporting a rider as
+// missing.
+func (s *RiderLocationStore) FindMissingPings(ctx context.Context, riderIDs []string, batchSize int) ([]string, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("redis: rider location client is nil")
+	}
+	if len(riderIDs) == 0 {
+		return nil, nil
+	}
+	if batchSize <= 0 {
+		batchSize = DefaultPingCheckBatchSize
+	}
+
+	var missing []string
+	for start := 0; start < len(riderIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(riderIDs) {
+			end = len(riderIDs)
+		}
+		batch := riderIDs[start:end]
+		cmds := make([]*goredis.IntCmd, len(batch))
+		_, err := s.client.Pipelined(ctx, func(pipe goredis.Pipeliner) error {
+			for i, riderID := range batch {
+				if strings.TrimSpace(riderID) == "" {
+					return errors.New("redis: rider_id is required to check ping presence")
+				}
+				cmds[i] = pipe.Exists(ctx, PingKey(riderID))
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("redis: check rider ping keys: %w", err)
+		}
+		for i, cmd := range cmds {
+			n, err := cmd.Result()
+			if err != nil {
+				return nil, fmt.Errorf("redis: check rider %s ping key: %w", batch[i], err)
+			}
+			if n == 0 {
+				missing = append(missing, batch[i])
+			}
+		}
+	}
+	return missing, nil
+}
+
+// RemoveFromGeo removes riderID from geo:riders:{city_id}. It is called by the
+// offline sweep only after Postgres's compare-and-set marked the rider offline
+// (PLAN §8.7). It leaves pos:{rider_id} untouched.
+func (s *RiderLocationStore) RemoveFromGeo(ctx context.Context, cityID, riderID string) error {
+	if s == nil || s.client == nil {
+		return errors.New("redis: rider location client is nil")
+	}
+	if err := validateRiderIDs(cityID, riderID); err != nil {
+		return err
+	}
+	if err := s.client.ZRem(ctx, GeoRidersKey(cityID), riderID).Err(); err != nil {
+		return fmt.Errorf("redis: remove rider %s from city %s GEO set: %w", riderID, cityID, err)
+	}
+	return nil
+}
+
+// RemoveFromGeoIfPingMissing removes riderID from geo:riders:{city_id} only
+// when ping:{rider_id} does not exist. It is used by the offline sweep's
+// durable retry path so a rider who pinged back online between the CAS and the
+// retry is never removed from GEO. It returns true when the member was removed
+// and false when a live ping kept it in place. pos:{rider_id} is untouched.
+func (s *RiderLocationStore) RemoveFromGeoIfPingMissing(ctx context.Context, cityID, riderID string) (bool, error) {
+	if s == nil || s.client == nil {
+		return false, errors.New("redis: rider location client is nil")
+	}
+	if err := validateRiderIDs(cityID, riderID); err != nil {
+		return false, err
+	}
+	const script = `
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return 0
+end
+redis.call('ZREM', KEYS[2], ARGV[1])
+return 1`
+	removed, err := s.client.Eval(ctx, script, []string{PingKey(riderID), GeoRidersKey(cityID)}, riderID).Int64()
+	if err != nil {
+		return false, fmt.Errorf("redis: remove rider %s from city %s GEO set if ping missing: %w", riderID, cityID, err)
+	}
+	return removed == 1, nil
 }
 
 func validateRiderIDs(cityID, riderID string) error {

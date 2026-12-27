@@ -10,6 +10,7 @@ import (
 
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/jainprakhar845/tomato/internal/config"
 	platformredis "github.com/jainprakhar845/tomato/internal/platform/redis"
 	"github.com/jainprakhar845/tomato/internal/testutil"
 	"github.com/jainprakhar845/tomato/internal/types"
@@ -348,6 +349,10 @@ func (f failingSnapshotStore) LoadDispatchSnapshot(context.Context, string) (Ord
 	return OrderDispatchSnapshot{}, f.err
 }
 
+func (f failingSnapshotStore) LoadCooldownRiders(context.Context, string, time.Duration) (map[string]struct{}, error) {
+	return nil, f.err
+}
+
 func (f failingSnapshotStore) DeferOrder(context.Context, string) error {
 	return f.err
 }
@@ -460,6 +465,17 @@ func TestDispatchWorker_DefaultsAndErrorBackoff(t *testing.T) {
 	if w.stream != platformredis.DispatchReadyStream || w.group != platformredis.DispatchConsumerGroup {
 		t.Fatalf("defaults = (%s, %s), want (%s, %s)", w.stream, w.group, platformredis.DispatchReadyStream, platformredis.DispatchConsumerGroup)
 	}
+	if w.cooldown != DefaultOfferRetryCooldown {
+		t.Fatalf("default cooldown = %v, want %v", w.cooldown, DefaultOfferRetryCooldown)
+	}
+	w.WithCooldown(-1 * time.Second)
+	if w.cooldown != DefaultOfferRetryCooldown {
+		t.Fatalf("negative cooldown modified value to %v", w.cooldown)
+	}
+	w.WithCooldown(0)
+	if w.cooldown != 0 {
+		t.Fatalf("zero cooldown = %v, want 0", w.cooldown)
+	}
 
 	w.WithWorkerCount(1).WithErrorBackoff(80 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -471,5 +487,321 @@ func TestDispatchWorker_DefaultsAndErrorBackoff(t *testing.T) {
 	q.mu.Unlock()
 	if reads < 1 || reads > 5 {
 		t.Fatalf("read attempts in 200ms with 80ms backoff = %d, expected bounded retries (no hot spin)", reads)
+	}
+}
+
+// R18: with one rider nearby whose offer expires, no new offer is created
+// during OFFER_RETRY_COOLDOWN_SECONDS (the order is deferred), and a new offer
+// is created once the cooldown has elapsed.
+func TestOffer_CooldownReoffer(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://unused:unused@localhost:5432/unused")
+	t.Setenv("JWT_SECRET", "test-secret")
+	t.Setenv("OFFER_RETRY_COOLDOWN_SECONDS", "1")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if cfg.OfferRetryCooldown != time.Second {
+		t.Fatalf("cfg.OfferRetryCooldown = %v, want 1s", cfg.OfferRetryCooldown)
+	}
+
+	env := newOfferTestEnv(t)
+	rdb := testutil.Redis(t)
+	ctx := context.Background()
+	stream, group := isolatedStreamGroup(t)
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), stream).Err() })
+
+	city := env.seedCity(t, "R18City")
+	rider := env.seedRider(t, city.cityID, 2, true)
+	seedGeoPing(t, rdb, city.cityID, rider, 12.971, 77.59)
+	orderID := env.seedOrder(t, city, "r18-order", types.StatusReady)
+
+	offerSvc := NewOfferService(NewOfferStore(env.pool)).WithOfferTTL(200 * time.Millisecond)
+	offer1, err := offerSvc.CreateOffer(ctx, orderID, city.cityID, rider)
+	if err != nil {
+		t.Fatalf("CreateOffer offer1: %v", err)
+	}
+	waitForCondition(t, 3*time.Second, "offer1 expired by DB clock", func() bool {
+		var expired bool
+		_ = env.pool.QueryRow(ctx, `SELECT expires_at <= now() FROM offers WHERE id = $1`, offer1.ID).Scan(&expired)
+		return expired
+	})
+
+	enq := &fakeEnqueuer{}
+	expired, err := NewOfferExpirySweeper(env.pool, enq).SweepOnce(ctx)
+	if err != nil || expired != 1 {
+		t.Fatalf("SweepOnce = (%d, %v), want (1, nil)", expired, err)
+	}
+
+	consumer := platformredis.NewDispatchConsumer(rdb)
+	worker := NewWorker(consumer, NewWorkerStore(env.pool), offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithCooldown(cfg.OfferRetryCooldown)
+	if err := worker.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+
+	// During cooldown: no new offer, order deferred.
+	xaddJob(t, rdb, stream, orderID, city.cityID)
+	jobs, err := consumer.ReadJobs(ctx, stream, group, "c-0", 1, 50*time.Millisecond)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ReadJobs during cooldown = (%#v, %v)", jobs, err)
+	}
+	if err := worker.ProcessJob(ctx, jobs[0]); err != nil {
+		t.Fatalf("ProcessJob during cooldown: %v", err)
+	}
+	var totalOffers, attempt int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM offers WHERE order_id = $1`, orderID).Scan(&totalOffers); err != nil {
+		t.Fatalf("count offers during cooldown: %v", err)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT attempt FROM dispatch_state WHERE order_id = $1`, orderID).Scan(&attempt); err != nil {
+		t.Fatalf("read dispatch_state attempt: %v", err)
+	}
+	if totalOffers != 1 || attempt != 1 {
+		t.Fatalf("during cooldown: offers=%d attempt=%d, want (1, 1)", totalOffers, attempt)
+	}
+
+	// After cooldown elapses: the same rider receives a new OFFERED offer.
+	waitForCondition(t, 4*time.Second, "cooldown elapsed in Postgres", func() bool {
+		var elapsed bool
+		_ = env.pool.QueryRow(ctx, `
+SELECT ended_at <= now() - make_interval(secs => $2)
+FROM offers WHERE id = $1`, offer1.ID, cfg.OfferRetryCooldown.Seconds()).Scan(&elapsed)
+		return elapsed
+	})
+	xaddJob(t, rdb, stream, orderID, city.cityID)
+	jobs, err = consumer.ReadJobs(ctx, stream, group, "c-0", 1, 50*time.Millisecond)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ReadJobs after cooldown = (%#v, %v)", jobs, err)
+	}
+	if err := worker.ProcessJob(ctx, jobs[0]); err != nil {
+		t.Fatalf("ProcessJob after cooldown: %v", err)
+	}
+	var activeOffers int
+	var newOfferID string
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM offers WHERE order_id = $1 AND status = 'OFFERED'`, orderID).Scan(&activeOffers); err != nil {
+		t.Fatalf("count active offers after cooldown: %v", err)
+	}
+	if activeOffers != 1 {
+		t.Fatalf("active offers after cooldown = %d, want 1", activeOffers)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT id FROM offers WHERE order_id = $1 AND status = 'OFFERED'`, orderID).Scan(&newOfferID); err != nil {
+		t.Fatalf("fetch new offer id: %v", err)
+	}
+	if newOfferID == offer1.ID {
+		t.Fatalf("expected new offer row after cooldown, got original %s", offer1.ID)
+	}
+}
+
+func TestDispatchWorker_CooldownPrecedenceAndIsolation(t *testing.T) {
+	env := newOfferTestEnv(t)
+	ctx := context.Background()
+	city := env.seedCity(t, "CooldownPrecCity")
+
+	orderA := env.seedOrder(t, city, "cp-order-a", types.StatusReady)
+	orderB := env.seedOrder(t, city, "cp-order-b", types.StatusReady)
+
+	rExpThenCap := env.seedRider(t, city.cityID, 2, true)
+	rCapThenExp := env.seedRider(t, city.cityID, 2, true)
+	rRevAssign := env.seedRider(t, city.cityID, 2, true)
+	rRevThenDone := env.seedRider(t, city.cityID, 2, true)
+	rDoneAssign := env.seedRider(t, city.cityID, 2, true)
+	rOldExp := env.seedRider(t, city.cityID, 2, true)
+
+	insertOfferEndedAt := func(orderID, riderID string, status types.OfferStatus, reason *types.RevokeReason, ago time.Duration) {
+		t.Helper()
+		var reasonVal any
+		if reason != nil {
+			reasonVal = string(*reason)
+		}
+		if _, err := env.pool.Exec(ctx, `
+INSERT INTO offers (order_id, rider_id, status, revoke_reason, expires_at, ended_at)
+VALUES ($1, $2, $3, $4, now() - make_interval(secs => $5), now() - make_interval(secs => $5))`,
+			orderID, riderID, string(status), reasonVal, ago.Seconds()); err != nil {
+			t.Fatalf("insert offer (%s, %s): %v", riderID, status, err)
+		}
+	}
+	insertAssignmentEndedAt := func(orderID, riderID string, status types.AssignmentStatus, token int64, ago time.Duration) {
+		t.Helper()
+		if _, err := env.pool.Exec(ctx, `
+INSERT INTO assignments (order_id, rider_id, fencing_token, status, lease_expires_at, ended_at)
+VALUES ($1, $2, $3, $4, now() + interval '15 minutes', now() - make_interval(secs => $5))`,
+			orderID, riderID, token, string(status), ago.Seconds()); err != nil {
+			t.Fatalf("insert assignment (%s, %s): %v", riderID, status, err)
+		}
+	}
+
+	capReason := types.RevokeCapacity
+	// Older EXPIRED overridden by newer REVOKED(CAPACITY) -> eligible.
+	insertOfferEndedAt(orderA, rExpThenCap, types.OfferExpired, nil, 15*time.Second)
+	insertOfferEndedAt(orderA, rExpThenCap, types.OfferRevoked, &capReason, 5*time.Second)
+
+	// Older REVOKED(CAPACITY) overridden by newer EXPIRED -> blocked.
+	insertOfferEndedAt(orderA, rCapThenExp, types.OfferRevoked, &capReason, 15*time.Second)
+	insertOfferEndedAt(orderA, rCapThenExp, types.OfferExpired, nil, 5*time.Second)
+
+	// Recent REVOKED assignment -> blocked.
+	insertAssignmentEndedAt(orderA, rRevAssign, types.AssignmentRevoked, 1, 5*time.Second)
+
+	// Older REVOKED assignment overridden by newer COMPLETED assignment -> eligible.
+	insertAssignmentEndedAt(orderA, rRevThenDone, types.AssignmentRevoked, 1, 15*time.Second)
+	insertAssignmentEndedAt(orderA, rRevThenDone, types.AssignmentCompleted, 2, 5*time.Second)
+
+	// COMPLETED assignment only -> eligible.
+	insertAssignmentEndedAt(orderA, rDoneAssign, types.AssignmentCompleted, 1, 5*time.Second)
+
+	// EXPIRED offer older than cooldown -> eligible.
+	insertOfferEndedAt(orderA, rOldExp, types.OfferExpired, nil, 120*time.Second)
+
+	store := NewWorkerStore(env.pool)
+	blockedA, err := store.LoadCooldownRiders(ctx, orderA, 90*time.Second)
+	if err != nil {
+		t.Fatalf("LoadCooldownRiders orderA: %v", err)
+	}
+	if len(blockedA) != 2 {
+		t.Fatalf("blockedA = %v, want exactly {rCapThenExp=%s, rRevAssign=%s}", blockedA, rCapThenExp, rRevAssign)
+	}
+	if _, ok := blockedA[rCapThenExp]; !ok {
+		t.Fatalf("expected rCapThenExp=%s in blockedA=%v", rCapThenExp, blockedA)
+	}
+	if _, ok := blockedA[rRevAssign]; !ok {
+		t.Fatalf("expected rRevAssign=%s in blockedA=%v", rRevAssign, blockedA)
+	}
+
+	// Cross-order isolation: orderB has no history, so nothing is blocked.
+	blockedB, err := store.LoadCooldownRiders(ctx, orderB, 90*time.Second)
+	if err != nil {
+		t.Fatalf("LoadCooldownRiders orderB: %v", err)
+	}
+	if len(blockedB) != 0 {
+		t.Fatalf("blockedB = %v, want empty", blockedB)
+	}
+
+	// Zero cooldown short-circuits without blocking anyone.
+	disabled, err := store.LoadCooldownRiders(ctx, orderA, 0)
+	if err != nil || disabled != nil {
+		t.Fatalf("LoadCooldownRiders cooldown=0 = (%v, %v), want (nil, nil)", disabled, err)
+	}
+}
+
+type countingSnapshotStore struct {
+	base          dispatchSnapshotStore
+	cooldownErr   error
+	cooldownCalls int
+}
+
+func (c *countingSnapshotStore) LoadDispatchSnapshot(ctx context.Context, orderID string) (OrderDispatchSnapshot, error) {
+	return c.base.LoadDispatchSnapshot(ctx, orderID)
+}
+
+func (c *countingSnapshotStore) LoadCooldownRiders(ctx context.Context, orderID string, cooldown time.Duration) (map[string]struct{}, error) {
+	c.cooldownCalls++
+	if c.cooldownErr != nil {
+		return nil, c.cooldownErr
+	}
+	return c.base.LoadCooldownRiders(ctx, orderID, cooldown)
+}
+
+func (c *countingSnapshotStore) DeferOrder(ctx context.Context, orderID string) error {
+	return c.base.DeferOrder(ctx, orderID)
+}
+
+func TestDispatchWorker_CooldownSharedAcrossRadiiAndErrorLeavesPending(t *testing.T) {
+	env := newOfferTestEnv(t)
+	rdb := testutil.Redis(t)
+	ctx := context.Background()
+	stream, group := isolatedStreamGroup(t)
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), stream).Err() })
+
+	city := env.seedCity(t, "CooldownRadiiCity")
+	rNear := env.seedRider(t, city.cityID, 2, true) // 1.1 km (in cooldown)
+	rTen := env.seedRider(t, city.cityID, 2, true)  // 7.0 km (eligible)
+	seedGeoPing(t, rdb, city.cityID, rNear, 12.98, 77.59)
+	seedGeoPing(t, rdb, city.cityID, rTen, 13.033, 77.59)
+
+	orderID := env.seedOrder(t, city, "cr-1", types.StatusReady)
+	if _, err := env.pool.Exec(ctx, `
+INSERT INTO offers (order_id, rider_id, status, expires_at, ended_at)
+VALUES ($1, $2, 'EXPIRED', now() - interval '5 seconds', now() - interval '5 seconds')`,
+		orderID, rNear); err != nil {
+		t.Fatalf("seed expired offer for rNear: %v", err)
+	}
+
+	consumer := platformredis.NewDispatchConsumer(rdb)
+	offerSvc := NewOfferService(NewOfferStore(env.pool))
+	baseStore := NewWorkerStore(env.pool)
+
+	// 1. Transient cooldown DB error leaves stream job pending.
+	errStore := &countingSnapshotStore{base: baseStore, cooldownErr: errors.New("cooldown db down")}
+	errWorker := NewWorker(consumer, errStore, offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithCooldown(90 * time.Second)
+	if err := errWorker.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+	xaddJob(t, rdb, stream, orderID, city.cityID)
+	jobs, err := consumer.ReadJobs(ctx, stream, group, "c-0", 1, 50*time.Millisecond)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ReadJobs = (%#v, %v)", jobs, err)
+	}
+	if err := errWorker.ProcessJob(ctx, jobs[0]); err == nil {
+		t.Fatal("expected error when LoadCooldownRiders fails")
+	}
+	pending, err := rdb.XPending(ctx, stream, group).Result()
+	if err != nil || pending.Count != 1 {
+		t.Fatalf("pending count after cooldown error = (%#v, %v), want 1", pending, err)
+	}
+
+	// 2. Shared cooldown snapshot: 5 km skips rNear, 10 km reuses snapshot and offers rTen.
+	okStore := &countingSnapshotStore{base: baseStore}
+	okWorker := NewWorker(consumer, okStore, offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithCooldown(90 * time.Second)
+	if err := okWorker.ProcessJob(ctx, jobs[0]); err != nil {
+		t.Fatalf("ProcessJob with shared cooldown: %v", err)
+	}
+	if okStore.cooldownCalls != 1 {
+		t.Fatalf("LoadCooldownRiders calls = %d, want 1 (shared across 5 km and 10 km)", okStore.cooldownCalls)
+	}
+	var offeredRider string
+	if err := env.pool.QueryRow(ctx, `SELECT rider_id FROM offers WHERE order_id = $1 AND status = 'OFFERED'`, orderID).Scan(&offeredRider); err != nil {
+		t.Fatalf("read active offer: %v", err)
+	}
+	if offeredRider != rTen {
+		t.Fatalf("offered rider = %s, want rTen=%s", offeredRider, rTen)
+	}
+	pending, err = rdb.XPending(ctx, stream, group).Result()
+	if err != nil || pending.Count != 0 {
+		t.Fatalf("pending count after success = (%#v, %v), want 0", pending, err)
+	}
+
+	// 3. WithCooldown(0) disables cooldown queries entirely.
+	order2 := env.seedOrder(t, city, "cr-2", types.StatusReady)
+	if _, err := env.pool.Exec(ctx, `
+INSERT INTO offers (order_id, rider_id, status, expires_at, ended_at)
+VALUES ($1, $2, 'EXPIRED', now() - interval '5 seconds', now() - interval '5 seconds')`,
+		order2, rNear); err != nil {
+		t.Fatalf("seed expired offer for order2: %v", err)
+	}
+	zeroStore := &countingSnapshotStore{base: baseStore}
+	zeroWorker := NewWorker(consumer, zeroStore, offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithCooldown(0)
+	if err := zeroWorker.ProcessJob(ctx, platformredis.DispatchJob{MessageID: "9-0", OrderID: order2, CityID: city.cityID}); err != nil {
+		t.Fatalf("ProcessJob cooldown=0: %v", err)
+	}
+	if zeroStore.cooldownCalls != 0 {
+		t.Fatalf("LoadCooldownRiders calls with cooldown=0 = %d, want 0", zeroStore.cooldownCalls)
+	}
+	var offeredRider2 string
+	if err := env.pool.QueryRow(ctx, `SELECT rider_id FROM offers WHERE order_id = $1 AND status = 'OFFERED'`, order2).Scan(&offeredRider2); err != nil {
+		t.Fatalf("read order2 active offer: %v", err)
+	}
+	if offeredRider2 != rNear {
+		t.Fatalf("order2 offered rider = %s, want rNear=%s", offeredRider2, rNear)
 	}
 }
