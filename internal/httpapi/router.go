@@ -42,6 +42,8 @@ func NewRouter(authn *auth.Service) *Router {
 	})
 
 	r.Handle(http.MethodGet, "/healthz", http.HandlerFunc(healthz))
+	r.Handle(http.MethodGet, "/docs", http.HandlerFunc(serveDocsHTML))
+	r.Handle(http.MethodGet, "/docs/openapi.json", http.HandlerFunc(serveOpenAPISpec))
 	return r
 }
 

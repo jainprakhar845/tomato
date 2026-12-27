@@ -1,0 +1,992 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Tomato Delivery Backend API",
+    "version": "1.0.0",
+    "description": "Real-time food delivery backend with idempotent order creation, async rider dispatch, live SSE tracking, signed payment webhooks, deterministic support Q&A, and eval seeding hooks."
+  },
+  "servers": [
+    {
+      "url": "http://localhost:8080",
+      "description": "Default local API server (HTTP_ADDR=:8080)"
+    }
+  ],
+  "tags": [
+    { "name": "Orders", "description": "Order creation, state transitions, and retrieval" },
+    { "name": "Tracking", "description": "Live Server-Sent Events (SSE) tracking stream" },
+    { "name": "Riders", "description": "High-frequency rider location pings and offer handling" },
+    { "name": "Payments", "description": "Signed payment provider webhook processing" },
+    { "name": "Support", "description": "Deterministic tool-grounded support Q&A and delay classification" },
+    { "name": "Eval", "description": "Automated evaluation hooks mounted only when EVAL_ENABLED=true" },
+    { "name": "Docs", "description": "OpenAPI documentation endpoints" },
+    { "name": "Health", "description": "Process liveness check" }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "HS256 JWT with claims sub, role (customer | restaurant | rider | admin), city (required for non-admin, empty for admin), and exp. Actor tokens live 24h; admin tokens live 48h. No refresh-token mechanism exists."
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "VALIDATION_ERROR",
+                  "UNAUTHORIZED",
+                  "FORBIDDEN",
+                  "NOT_FOUND",
+                  "CONFLICT",
+                  "ILLEGAL_TRANSITION",
+                  "OFFER_EXPIRED",
+                  "OFFER_REVOKED",
+                  "CAPACITY_EXCEEDED",
+                  "IDEMPOTENCY_KEY_REUSED",
+                  "INTERNAL_ERROR"
+                ]
+              },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      },
+      "Coordinates": {
+        "type": "object",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": { "type": "number", "format": "double", "minimum": -90, "maximum": 90 },
+          "lng": { "type": "number", "format": "double", "minimum": -180, "maximum": 180 }
+        }
+      },
+      "OrderItemInput": {
+        "type": "object",
+        "required": ["qty"],
+        "properties": {
+          "item_id": { "type": "string", "nullable": true },
+          "name": { "type": "string", "nullable": true },
+          "qty": { "type": "integer", "minimum": 1 },
+          "price": { "type": "number", "format": "double", "minimum": 0 }
+        }
+      },
+      "CreateOrderRequest": {
+        "type": "object",
+        "required": ["restaurant_id"],
+        "description": "Requires delivery coordinates either as top-level lat/lng or nested under delivery or location.",
+        "properties": {
+          "restaurant_id": { "type": "string", "format": "uuid" },
+          "lat": { "type": "number", "format": "double", "minimum": -90, "maximum": 90 },
+          "lng": { "type": "number", "format": "double", "minimum": -180, "maximum": 180 },
+          "delivery": { "$ref": "#/components/schemas/Coordinates" },
+          "location": { "$ref": "#/components/schemas/Coordinates" },
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OrderItemInput" }
+          },
+          "total": { "type": "number", "format": "double", "minimum": 0 }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "required": [
+          "id",
+          "city_id",
+          "restaurant_id",
+          "customer_id",
+          "idempotency_key",
+          "status",
+          "total",
+          "delivery_lat",
+          "delivery_lng",
+          "payment_due_at",
+          "placed_at",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "city_id": { "type": "string", "format": "uuid" },
+          "restaurant_id": { "type": "string", "format": "uuid" },
+          "customer_id": { "type": "string", "format": "uuid" },
+          "idempotency_key": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"]
+          },
+          "cancel_reason": {
+            "type": "string",
+            "nullable": true,
+            "enum": ["CUSTOMER_REQUEST", "ADMIN_REQUEST", "PAYMENT_TIMEOUT", "PAYMENT_FAILED"]
+          },
+          "total": { "type": "number", "format": "double" },
+          "rider_id": { "type": "string", "format": "uuid", "nullable": true },
+          "delivery_lat": { "type": "number", "format": "double" },
+          "delivery_lng": { "type": "number", "format": "double" },
+          "payment_due_at": { "type": "string", "format": "date-time" },
+          "placed_at": { "type": "string", "format": "date-time" },
+          "accepted_at": { "type": "string", "format": "date-time", "nullable": true },
+          "ready_at": { "type": "string", "format": "date-time", "nullable": true },
+          "picked_up_at": { "type": "string", "format": "date-time", "nullable": true },
+          "delivered_at": { "type": "string", "format": "date-time", "nullable": true },
+          "cancelled_at": { "type": "string", "format": "date-time", "nullable": true },
+          "created_at": { "type": "string", "format": "date-time" },
+          "updated_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "UpdateOrderStatusRequest": {
+        "type": "object",
+        "required": ["status"],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["READY", "PICKED_UP", "DELIVERED", "CANCELLED", "CANCEL"],
+            "description": "CANCEL is accepted as an alias for CANCELLED."
+          }
+        }
+      },
+      "RiderLocationRequest": {
+        "type": "object",
+        "required": ["lat", "lng"],
+        "properties": {
+          "lat": { "type": "number", "format": "double", "minimum": -90, "maximum": 90 },
+          "lng": { "type": "number", "format": "double", "minimum": -180, "maximum": 180 }
+        }
+      },
+      "RiderOfferSummary": {
+        "type": "object",
+        "required": ["offer_id", "order_id"],
+        "properties": {
+          "offer_id": { "type": "string", "format": "uuid" },
+          "order_id": { "type": "string", "format": "uuid" }
+        }
+      },
+      "ListRiderOffersResponse": {
+        "type": "object",
+        "required": ["offers"],
+        "properties": {
+          "offers": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RiderOfferSummary" }
+          }
+        }
+      },
+      "AcceptOfferResponse": {
+        "type": "object",
+        "required": ["offer_id", "order_id", "status"],
+        "properties": {
+          "offer_id": { "type": "string", "format": "uuid" },
+          "order_id": { "type": "string", "format": "uuid" },
+          "status": { "type": "string", "enum": ["ACCEPTED"] }
+        }
+      },
+      "PaymentWebhookRequest": {
+        "type": "object",
+        "required": ["id", "type", "data"],
+        "properties": {
+          "id": { "type": "string" },
+          "type": { "type": "string", "example": "payment.succeeded" },
+          "data": {
+            "type": "object",
+            "required": ["order_id"],
+            "properties": {
+              "order_id": { "type": "string", "format": "uuid" },
+              "amount": { "type": "number", "format": "double" }
+            }
+          }
+        }
+      },
+      "PaymentWebhookResponse": {
+        "type": "object",
+        "required": ["received", "outcome"],
+        "properties": {
+          "received": { "type": "boolean" },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "APPLIED",
+              "PAYMENT_FAILED",
+              "ORPHAN_ORDER",
+              "ILLEGAL_STATE",
+              "UNSUPPORTED_TYPE",
+              "DUPLICATE"
+            ]
+          }
+        }
+      },
+      "SupportAskRequest": {
+        "type": "object",
+        "required": ["order_id", "question"],
+        "properties": {
+          "order_id": {
+            "type": "string",
+            "description": "Order UUID or caller-scoped Idempotency-Key."
+          },
+          "question": { "type": "string" }
+        }
+      },
+      "SupportAskResponse": {
+        "type": "object",
+        "required": ["answer", "delay_reason"],
+        "properties": {
+          "answer": { "type": "string" },
+          "delay_reason": {
+            "type": "string",
+            "enum": [
+              "",
+              "payment_pending",
+              "kitchen_slow",
+              "waiting_for_rider",
+              "rider_offline",
+              "rider_unreachable_post_pickup",
+              "not_delivered"
+            ]
+          }
+        }
+      },
+      "EvalActorsRequest": {
+        "type": "object",
+        "required": ["near"],
+        "properties": {
+          "riders": { "type": "integer", "minimum": 0 },
+          "restaurants": { "type": "integer", "minimum": 0 },
+          "customers": { "type": "integer", "minimum": 0 },
+          "near": { "$ref": "#/components/schemas/Coordinates" },
+          "rider_capacity": { "type": "integer", "minimum": 1, "default": 2 }
+        }
+      },
+      "EvalRider": {
+        "type": "object",
+        "required": ["id", "token", "capacity"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "token": { "type": "string" },
+          "capacity": { "type": "integer" }
+        }
+      },
+      "EvalActor": {
+        "type": "object",
+        "required": ["id", "token"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "token": { "type": "string" }
+        }
+      },
+      "EvalActorsResponse": {
+        "type": "object",
+        "required": ["riders", "restaurants", "customers"],
+        "properties": {
+          "riders": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EvalRider" }
+          },
+          "restaurants": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EvalActor" }
+          },
+          "customers": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EvalActor" }
+          }
+        }
+      },
+      "EvalAdminResponse": {
+        "type": "object",
+        "required": ["id", "token"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "example": "a0000000-0000-4000-8000-000000000001"
+          },
+          "token": { "type": "string" }
+        }
+      }
+    },
+    "responses": {
+      "InternalServerError": {
+        "description": "Internal server error (code: INTERNAL_ERROR)",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/api/orders": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Create an order (idempotent)",
+        "description": "Creates an order in PLACED status for the authenticated customer. Idempotency-Key is required; replaying the same key and body returns 200 with the original order, while reusing the key with a different body returns 409 IDEMPOTENCY_KEY_REUSED.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "Mandatory client-supplied idempotency key (one key per order for its lifetime)."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateOrderRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Order created",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Order" }
+              }
+            }
+          },
+          "200": {
+            "description": "Idempotent replay returning existing order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Order" }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing Idempotency-Key or invalid payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid JWT",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden role or cross-city order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Restaurant not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "409": {
+            "description": "Idempotency key reused with a different request body",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/orders/{id}": {
+      "get": {
+        "tags": ["Orders"],
+        "summary": "Get order by ID",
+        "description": "Returns the order for the owning customer, the order's restaurant, the actively assigned rider, or admin.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order details",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Order" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid order UUID",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller does not have access to this order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Order not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/orders/{id}/status": {
+      "post": {
+        "tags": ["Orders"],
+        "summary": "Transition order status",
+        "description": "Enforces actor-specific transitions: restaurant marks ACCEPTED -> READY (enqueuing dispatch asynchronously); assigned rider marks READY -> PICKED_UP -> DELIVERED through the assignment fence; owning customer or admin marks pre-DELIVERED orders CANCELLED.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdateOrderStatusRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Order" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid order UUID or unknown status",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Role or actor not permitted for this transition or order",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Order not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "409": {
+            "description": "Illegal transition or stale assignment fence",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/orders/{id}/track": {
+      "get": {
+        "tags": ["Tracking"],
+        "summary": "Stream live order tracking updates (SSE)",
+        "description": "Server-Sent Events (text/event-stream) stream for the owning customer, restaurant, actively assigned rider, or admin. Emits an initial snapshot followed by live status, assignment, location, and eta events plus ': keepalive' comments every SSE_KEEPALIVE_SECONDS (default 15s). Location events carry the real server receive timestamp ts in Unix milliseconds and are never fabricated.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SSE stream (events: status, assignment, location, eta)",
+            "content": {
+              "text/event-stream": {
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid order UUID",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Order not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/riders/{id}/location": {
+      "post": {
+        "tags": ["Riders"],
+        "summary": "Submit rider location ping",
+        "description": "Ingests high-frequency rider pings (~5s) into Redis GEO, presence TTL, and pos: hash (recording server receive time ts as the assignment lease heartbeat). Writes to Postgres only on offline-to-online transition. Publishes live location and eta events for active orders.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RiderLocationRequest" }
+            }
+          }
+        },
+        "responses": {
+          "204": { "description": "Location recorded" },
+          "400": {
+            "description": "Invalid UUID or out-of-range coordinates",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized or unknown rider",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Rider cannot ping for another rider",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers": {
+      "get": {
+        "tags": ["Riders"],
+        "summary": "List active offers for a rider",
+        "description": "Returns non-expired OFFERED dispatch offers for the authenticated rider.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active offers",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ListRiderOffersResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid rider UUID",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      "post": {
+        "tags": ["Riders"],
+        "summary": "Accept a dispatch offer",
+        "description": "Transactionally accepts an active offer and creates an ACTIVE assignment under the global lock order (order -> offer -> rider -> assignment).",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "name": "offerId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Offer accepted",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/AcceptOfferResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid UUID",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "Offer not found",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (OFFER_EXPIRED, OFFER_REVOKED, CAPACITY_EXCEEDED, or CONFLICT)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/payments/webhook": {
+      "post": {
+        "tags": ["Payments"],
+        "summary": "Receive signed payment webhook",
+        "description": "Verifies X-Signature: t=<unix>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, \"<t>.<raw body>\")> in constant time within WEBHOOK_TOLERANCE_SECONDS (default 300s). Processes events idempotently by event id and moves PLACED -> ACCEPTED only on payment.succeeded.",
+        "parameters": [
+          {
+            "name": "X-Signature",
+            "in": "header",
+            "required": true,
+            "schema": { "type": "string" },
+            "description": "Format: t=<unix_seconds>,v1=<hex_hmac_sha256>"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/PaymentWebhookRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Verified webhook processed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PaymentWebhookResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed X-Signature header or invalid JSON payload",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Stale timestamp or invalid HMAC signature",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/support/ask": {
+      "post": {
+        "tags": ["Support"],
+        "summary": "Ask order support / classify delay cause",
+        "description": "Answers questions using deterministic tool calls over real Postgres and Redis order data without fabricating status or location. Idempotency-Key lookups are scoped to the calling customer.",
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/SupportAskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool-grounded answer and delay classification",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SupportAskResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "403": {
+            "description": "Only customer and admin roles are allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/eval/actors": {
+      "post": {
+        "tags": ["Eval"],
+        "summary": "Seed evaluation riders, restaurants, and customers (EVAL_ENABLED=true only)",
+        "description": "Mounted only when EVAL_ENABLED=true (returns 404 otherwise). Seeds riders (online with fresh Redis GEO/ping within 500m of near), restaurants, and customers in the shared eval city and returns 24h JWTs.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/EvalActorsRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Seeded actors and JWT tokens",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EvalActorsResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid seed parameters",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "404": {
+            "description": "EVAL_ENABLED is false",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/api/eval/admin": {
+      "post": {
+        "tags": ["Eval"],
+        "summary": "Issue an admin JWT (EVAL_ENABLED=true only)",
+        "description": "The ONLY admin onboarding path in the API (there is no login route). Returns the fixed admin id (a0000000-0000-4000-8000-000000000001) and a 48h admin JWT. There is no refresh-token mechanism, so call this endpoint again for a fresh admin JWT. Mounted ONLY when EVAL_ENABLED=true and returns 404 otherwise. Never enable EVAL_ENABLED in production.",
+        "responses": {
+          "200": {
+            "description": "Fixed admin id and 48h admin JWT",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EvalAdminResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "EVAL_ENABLED is false",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorEnvelope" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalServerError" }
+        }
+      }
+    },
+    "/docs": {
+      "get": {
+        "tags": ["Docs"],
+        "summary": "Serve interactive OpenAPI documentation HTML",
+        "responses": {
+          "200": {
+            "description": "HTML OpenAPI documentation page",
+            "content": {
+              "text/html": {
+                "schema": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/docs/openapi.json": {
+      "get": {
+        "tags": ["Docs"],
+        "summary": "Serve raw OpenAPI 3 specification JSON",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.0.3 JSON document",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": ["Health"],
+        "summary": "Liveness check",
+        "description": "Returns 200 OK with an empty body when the HTTP server is running.",
+        "responses": {
+          "200": { "description": "Process is alive" }
+        }
+      }
+    }
+  }
+}
