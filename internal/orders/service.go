@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/jainprakhar845/tomato/internal/platform/clock"
+	"github.com/jainprakhar845/tomato/internal/tracking"
 	"github.com/jainprakhar845/tomato/internal/types"
+	"log"
 )
 
 // ErrIllegalTransition is returned when a status change is not in the
@@ -40,6 +42,7 @@ var (
 
 const (
 	defaultPaymentTimeout = 15 * time.Minute
+	postCommitTimeout     = 2 * time.Second
 	maxOrderAmount        = 9999999999.99 // Postgres NUMERIC(12,2) limit
 	maxOrderCents         = 999999999999  // maxOrderAmount in integer cents
 )
@@ -193,16 +196,33 @@ type orderStore interface {
 	TransitionStatus(ctx context.Context, params TransitionParams) (types.Order, error)
 	MarkReady(ctx context.Context, orderID, restaurantID string) (types.Order, error)
 	RiderTransition(ctx context.Context, params RiderTransitionParams) (types.Order, error)
-	CancelOrder(ctx context.Context, params CancelOrderParams) (types.Order, error)
+	CancelOrderWithDetails(ctx context.Context, params CancelOrderParams) (CancelOrderResult, error)
 }
 
-// Service owns the order state machine and order workflows. T05 defines the
-// transition table; T06 adds idempotent order creation; T07 adds order reads
-// with authorization and conditional-update transitions.
+type trackingUpdater interface {
+	UpdateOrderGeoStatus(ctx context.Context, orderID, status string) (bool, error)
+	ClearOrderTracking(ctx context.Context, riderID, orderID string) error
+}
+
+// Service owns the order state machine and order workflows.
 type Service struct {
 	store          orderStore
+	publisher      tracking.Publisher
+	tracking       trackingUpdater
 	paymentTimeout time.Duration
 	clock          clock.Clock
+}
+
+// WithPublisher configures the post-commit tracking event publisher.
+func (s *Service) WithPublisher(p tracking.Publisher) *Service {
+	s.publisher = p
+	return s
+}
+
+// WithTracking configures the post-commit Redis tracking-key updater.
+func (s *Service) WithTracking(t trackingUpdater) *Service {
+	s.tracking = t
+	return s
 }
 
 // NewService returns a Service backed by store.
@@ -239,12 +259,17 @@ func (s *Service) Transition(ctx context.Context, input TransitionInput) (types.
 	if !ok {
 		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, input.From, input.To, input.Actor, input.Trigger)
 	}
-	return s.store.TransitionStatus(ctx, TransitionParams{
+	order, err := s.store.TransitionStatus(ctx, TransitionParams{
 		OrderID:      input.OrderID,
 		From:         tr.From,
 		To:           tr.To,
 		CancelReason: tr.CancelReason,
 	})
+	if err != nil {
+		return types.Order{}, err
+	}
+	s.publishStatus(ctx, order)
+	return order, nil
 }
 
 // MarkReady lets the owning restaurant transition an ACCEPTED order to READY
@@ -269,7 +294,12 @@ func (s *Service) MarkReady(ctx context.Context, orderID string, actor ActorKind
 		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, order.Status, types.StatusReady, actor, TriggerRestaurantReady)
 	}
 
-	return s.store.MarkReady(ctx, orderID, actorID)
+	updated, err := s.store.MarkReady(ctx, orderID, actorID)
+	if err != nil {
+		return types.Order{}, err
+	}
+	s.publishStatus(ctx, updated)
+	return updated, nil
 }
 
 // MarkPickedUp lets the actively assigned rider transition a READY order to
@@ -300,11 +330,21 @@ func (s *Service) CancelOrder(ctx context.Context, orderID string, actor ActorKi
 	if actor != ActorCustomer && actor != ActorAdmin {
 		return types.Order{}, ErrForbidden
 	}
-	return s.store.CancelOrder(ctx, CancelOrderParams{
+	res, err := s.store.CancelOrderWithDetails(ctx, CancelOrderParams{
 		OrderID: orderID,
 		Actor:   actor,
 		ActorID: actorID,
 	})
+	if err != nil {
+		return types.Order{}, err
+	}
+	s.publishStatus(ctx, res.Order)
+	if res.RevokedAssignment != nil {
+		ra := res.RevokedAssignment
+		s.clearOrderTracking(ctx, ra.RiderID, res.Order.ID)
+		s.publishAssignment(ctx, res.Order.ID, ra.RiderID, types.AssignmentRevoked, &ra.ID, &ra.FencingToken, res.Order.UpdatedAt.UTC())
+	}
+	return res.Order, nil
 }
 
 func (s *Service) transitionByRider(
@@ -322,13 +362,99 @@ func (s *Service) transitionByRider(
 	if !ok {
 		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, from, to, actor, trigger)
 	}
-	return s.store.RiderTransition(ctx, RiderTransitionParams{
+	order, err := s.store.RiderTransition(ctx, RiderTransitionParams{
 		OrderID:     orderID,
 		From:        tr.From,
 		To:          tr.To,
 		RiderID:     riderID,
 		RiderCityID: riderCityID,
 	})
+	if err != nil {
+		return types.Order{}, err
+	}
+	if to == types.StatusPickedUp {
+		s.updateOrderGeoStatus(ctx, order.ID, string(types.StatusPickedUp))
+		s.publishStatus(ctx, order)
+	} else if to == types.StatusDelivered {
+		s.clearOrderTracking(ctx, riderID, order.ID)
+		s.publishStatus(ctx, order)
+		token := order.FencingToken
+		s.publishAssignment(ctx, order.ID, riderID, types.AssignmentCompleted, order.ActiveAssignmentID, &token, order.UpdatedAt.UTC())
+	}
+	return order, nil
+}
+
+func (s *Service) publishStatus(ctx context.Context, order types.Order) {
+	if s.publisher == nil {
+		return
+	}
+	var cancelReason *string
+	if order.CancelReason != nil {
+		str := string(*order.CancelReason)
+		cancelReason = &str
+	}
+	ev, err := tracking.NewStatusEvent(tracking.StatusPayload{
+		OrderID:      order.ID,
+		Status:       string(order.Status),
+		CancelReason: cancelReason,
+		RiderID:      order.AssignedRiderID,
+		At:           order.UpdatedAt.UTC(),
+	})
+	if err != nil {
+		log.Printf("orders: build status event for order %s: %v", order.ID, err)
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	if err := s.publisher.PublishEvent(pubCtx, order.ID, ev); err != nil {
+		log.Printf("orders: publish status event for order %s: %v", order.ID, err)
+	}
+}
+
+func (s *Service) publishAssignment(ctx context.Context, orderID, riderID string, status types.AssignmentStatus, assignmentID *string, fencingToken *int64, at time.Time) {
+	if s.publisher == nil {
+		return
+	}
+	rID := riderID
+	ev, err := tracking.NewAssignmentEvent(tracking.AssignmentPayload{
+		OrderID:      orderID,
+		RiderID:      &rID,
+		Status:       string(status),
+		AssignmentID: assignmentID,
+		FencingToken: fencingToken,
+		At:           at,
+	})
+	if err != nil {
+		log.Printf("orders: build assignment event for order %s: %v", orderID, err)
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	if err := s.publisher.PublishEvent(pubCtx, orderID, ev); err != nil {
+		log.Printf("orders: publish assignment event for order %s: %v", orderID, err)
+	}
+}
+
+func (s *Service) updateOrderGeoStatus(ctx context.Context, orderID, status string) {
+	if s.tracking == nil {
+		return
+	}
+	updCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	if _, err := s.tracking.UpdateOrderGeoStatus(updCtx, orderID, status); err != nil {
+		log.Printf("orders: update ordergeo status for order %s: %v", orderID, err)
+	}
+}
+
+func (s *Service) clearOrderTracking(ctx context.Context, riderID, orderID string) {
+	if s.tracking == nil {
+		return
+	}
+	clrCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+	if err := s.tracking.ClearOrderTracking(clrCtx, riderID, orderID); err != nil {
+		log.Printf("orders: clear tracking for order %s rider %s: %v", orderID, riderID, err)
+	}
 }
 
 // GetOrder loads an order by id and enforces the read authorization matrix

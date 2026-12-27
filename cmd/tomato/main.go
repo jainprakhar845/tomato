@@ -30,6 +30,7 @@ import (
 	"github.com/jainprakhar845/tomato/internal/platform/postgres"
 	"github.com/jainprakhar845/tomato/internal/platform/redis"
 	"github.com/jainprakhar845/tomato/internal/riders"
+	"github.com/jainprakhar845/tomato/internal/tracking"
 )
 
 const (
@@ -130,10 +131,15 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 	clk := clock.System{}
 	enqueuer := redis.NewDispatchEnqueuer(client)
 	riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
+	trackingStore := redis.NewTrackingStore(client)
+	publisher := tracking.NewRedisPublisherWithStore(trackingStore)
 	offerSvc := dispatch.NewOfferService(dispatch.NewOfferStore(pool)).
 		WithOfferTTL(cfg.OfferTTL).
 		WithDBLeaseFallback(cfg.AssignmentDBLeaseFallback).
-		WithEnqueuer(enqueuer)
+		WithEnqueuer(enqueuer).
+		WithPublisher(publisher).
+		WithTracking(trackingStore).
+		WithClock(clk)
 
 	var (
 		worker      *dispatch.Worker
@@ -162,9 +168,12 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 	}
 
 	var (
-		server   *http.Server
-		listener net.Listener
-		serveErr chan error
+		server       *http.Server
+		listener     net.Listener
+		serveErr     chan error
+		hub          *tracking.Hub
+		cancelBridge context.CancelFunc
+		bridgeWG     sync.WaitGroup
 	)
 	if runAPI {
 		authn := auth.NewService(cfg.JWTSecret, clk)
@@ -172,14 +181,54 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		orderStore := orders.NewStore(pool)
 		orderSvc := orders.NewService(orderStore).
 			WithPaymentTimeout(cfg.PaymentTimeout).
-			WithClock(clk)
+			WithClock(clk).
+			WithPublisher(publisher).
+			WithTracking(trackingStore)
 		router.RegisterOrders(orderSvc, enqueuer)
+		hub = tracking.NewHub(tracking.DefaultSubscriberBuffer)
+		bridge := tracking.NewBridge(client, hub)
+		var bridgeCtx context.Context
+		bridgeCtx, cancelBridge = context.WithCancel(ctx)
+		bridgeWG.Add(1)
+		go func() {
+			defer bridgeWG.Done()
+			if err := bridge.Run(bridgeCtx); err != nil && bridgeCtx.Err() == nil {
+				fmt.Fprintf(stdout, "tomato: tracking bridge stopped: %v\n", err)
+			}
+		}()
+		readyTimer := time.NewTimer(startupTimeout)
+		select {
+		case <-bridge.Ready():
+			readyTimer.Stop()
+		case <-ctx.Done():
+			readyTimer.Stop()
+			cancelBridge()
+			hub.Close()
+			bridgeWG.Wait()
+			return nil
+		case <-readyTimer.C:
+			cancelBridge()
+			hub.Close()
+			bridgeWG.Wait()
+			return fmt.Errorf("tracking: timed out waiting for Redis PSUBSCRIBE confirmation")
+		}
+		router.RegisterTracking(httpapi.TrackingConfig{
+			Orders:       orderSvc,
+			Tracking:     trackingStore,
+			Hub:          hub,
+			Keepalive:    cfg.SSEKeepalive,
+			ETASpeedKmph: cfg.ETASpeedKmph,
+		})
 		paymentSvc := payments.NewService(payments.NewStore(pool, orderStore), cfg.WebhookSecret).
 			WithTolerance(cfg.WebhookTolerance).
-			WithClock(clk)
+			WithClock(clk).
+			WithPublisher(publisher)
 		router.RegisterPayments(paymentSvc)
 		riderSvc := riders.NewService(riders.NewStore(pool), riderLocations).
-			WithClock(clk)
+			WithClock(clk).
+			WithTracking(trackingStore).
+			WithPublisher(publisher).
+			WithETASpeed(cfg.ETASpeedKmph)
 		router.RegisterRiders(riderSvc)
 		router.RegisterOffers(offerSvc)
 		if cfg.EvalEnabled {
@@ -194,6 +243,9 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		}
 		listener, err = net.Listen("tcp", cfg.HTTPAddr)
 		if err != nil {
+			cancelBridge()
+			hub.Close()
+			bridgeWG.Wait()
 			return fmt.Errorf("http: listen %s: %w", cfg.HTTPAddr, err)
 		}
 
@@ -204,6 +256,11 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 				err = nil
 			}
 			serveErr <- err
+		}()
+		defer func() {
+			cancelBridge()
+			hub.Close()
+			bridgeWG.Wait()
 		}()
 	}
 
@@ -231,6 +288,13 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		go func() {
 			defer sweepWG.Done()
 			offerExpirySweeper.Run(sweepCtx)
+		}()
+		channelRebuildSweeper := dispatch.NewChannelRebuildSweeper(pool, trackingStore).
+			WithInterval(30 * cfg.SweepInterval)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			channelRebuildSweeper.Run(sweepCtx)
 		}()
 		sweepWG.Add(1)
 		go func() {
@@ -261,6 +325,10 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		}
 		return nil
 	case <-ctx.Done():
+		// Close active SSE subscriptions first so server.Shutdown drains
+		// streaming connections promptly instead of waiting for shutdownTimeout.
+		cancelBridge()
+		hub.Close()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {

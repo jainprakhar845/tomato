@@ -72,6 +72,14 @@ func (r *Router) RegisterOrders(svc *orders.Service, enqueuer DispatchEnqueuer) 
 		auth.RoleCustomer, auth.RoleRestaurant, auth.RoleRider, auth.RoleAdmin)
 }
 
+// RegisterTracking mounts GET /api/orders/{id}/track (SSE) with the same role
+// set as GET /api/orders/{id} (PLAN §7 #7, §10).
+func (r *Router) RegisterTracking(cfg TrackingConfig) {
+	h := newSSEHandler(cfg)
+	r.HandleRole(http.MethodGet, "/api/orders/{id}/track", http.HandlerFunc(h.track),
+		auth.RoleCustomer, auth.RoleRestaurant, auth.RoleRider, auth.RoleAdmin)
+}
+
 // RegisterRiders mounts the rider routes handled by svc.
 func (r *Router) RegisterRiders(svc *riders.Service) {
 	h := &ridersHandler{svc: svc}

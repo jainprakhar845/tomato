@@ -471,11 +471,11 @@ func (s *stubOrderStore) RiderTransition(_ context.Context, params RiderTransiti
 	return out, nil
 }
 
-func (s *stubOrderStore) CancelOrder(_ context.Context, params CancelOrderParams) (types.Order, error) {
+func (s *stubOrderStore) CancelOrderWithDetails(_ context.Context, params CancelOrderParams) (CancelOrderResult, error) {
 	s.cancelOrderCalls++
 	s.lastCancelOrderIn = params
 	if s.cancelOrderErr != nil {
-		return types.Order{}, s.cancelOrderErr
+		return CancelOrderResult{}, s.cancelOrderErr
 	}
 	out := s.order
 	out.Status = types.StatusCancelled
@@ -484,7 +484,7 @@ func (s *stubOrderStore) CancelOrder(_ context.Context, params CancelOrderParams
 		reason = types.CancelAdminRequest
 	}
 	out.CancelReason = &reason
-	return out, nil
+	return CancelOrderResult{Order: out}, nil
 }
 
 func TestService_Transition_RejectsInvalidTupleBeforeStore(t *testing.T) {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -31,9 +32,11 @@ type e2eRedisTracker struct {
 	mu       sync.Mutex
 	cityIDs  []string
 	riderIDs []string
+	orderIDs []string
 	orderMsg []string
 	citySet  map[string]struct{}
 	riderSet map[string]struct{}
+	orderSet map[string]struct{}
 }
 
 func newE2ERedisTracker(t *testing.T, rdb *goredis.Client) *e2eRedisTracker {
@@ -41,11 +44,13 @@ func newE2ERedisTracker(t *testing.T, rdb *goredis.Client) *e2eRedisTracker {
 	tr := &e2eRedisTracker{
 		citySet:  make(map[string]struct{}),
 		riderSet: make(map[string]struct{}),
+		orderSet: make(map[string]struct{}),
 	}
 	t.Cleanup(func() {
 		tr.mu.Lock()
 		cityIDs := append([]string(nil), tr.cityIDs...)
 		riderIDs := append([]string(nil), tr.riderIDs...)
+		orderIDs := append([]string(nil), tr.orderIDs...)
 		msgIDs := append([]string(nil), tr.orderMsg...)
 		tr.mu.Unlock()
 
@@ -58,13 +63,30 @@ func newE2ERedisTracker(t *testing.T, rdb *goredis.Client) *e2eRedisTracker {
 			_ = rdb.Del(ctx, redis.GeoRidersKey(cityID)).Err()
 		}
 		for _, riderID := range riderIDs {
-			_ = rdb.Del(ctx, redis.PosKey(riderID), redis.PingKey(riderID)).Err()
+			_ = rdb.Del(ctx, redis.PosKey(riderID), redis.PingKey(riderID), redis.OrdersOfRiderKey(riderID)).Err()
+		}
+		for _, orderID := range orderIDs {
+			_ = rdb.Del(ctx, redis.OrderGeoKey(orderID)).Err()
 		}
 		if len(msgIDs) > 0 {
 			_ = rdb.XDel(ctx, redis.DispatchReadyStream, msgIDs...).Err()
 		}
 	})
 	return tr
+}
+
+func (tr *e2eRedisTracker) trackOrders(orderIDs ...string) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, id := range orderIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := tr.orderSet[id]; !ok {
+			tr.orderSet[id] = struct{}{}
+			tr.orderIDs = append(tr.orderIDs, id)
+		}
+	}
 }
 
 func (tr *e2eRedisTracker) trackRiders(cityID string, riderIDs ...string) {
@@ -1217,4 +1239,240 @@ WHERE order_id = $1`, farOrder.ID).Scan(&farAttempt, &futureNext); err == nil &&
 			t.Fatalf("far-away rider %s unexpectedly received offers: %v", r.ID, offers)
 		}
 	}
+}
+
+type e2eSSEEvent struct {
+	Event string
+	Data  string
+}
+
+func readE2ESSEStream(resp *http.Response, out chan<- e2eSSEEvent, errCh chan<- error) {
+	br := bufio.NewReader(resp.Body)
+	var cur e2eSSEEvent
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			errCh <- err
+			return
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if cur.Event != "" || cur.Data != "" {
+				out <- cur
+				cur = e2eSSEEvent{}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event: ") {
+			cur.Event = strings.TrimPrefix(line, "event: ")
+		} else if strings.HasPrefix(line, "data: ") {
+			cur.Data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+}
+
+// TestE2E_Tracking implements E2E-2 (docs/PLAN.md §11, T20):
+// opens GET /api/orders/:id/track while running create -> pay -> READY ->
+// offer -> accept -> location ping -> PICKED_UP -> DELIVERED, asserting a
+// status event for every transition, an assignment event on accept, and a
+// location event (plus eta) carrying the ping's exact server receive ts.
+func TestE2E_Tracking(t *testing.T) {
+	env := newE2EStack(t, serveOptions{role: roleAll, workers: 2})
+
+	actors := env.seedActors(t, 1, 1, 1, 2, 12.9716, 77.5946)
+	rider := actors.Riders[0]
+	rest := actors.Restaurants[0]
+	cust := actors.Customers[0]
+
+	// 1. Create order (PLACED).
+	idemKey := fmt.Sprintf("e2e-track-%d", time.Now().UnixNano())
+	createBody := []byte(fmt.Sprintf(`{"restaurant_id":%q,"lat":12.978,"lng":77.605,"total":180}`, rest.ID))
+	st, _, body := env.doJSON(t, http.MethodPost, "/api/orders", cust.Token, map[string]string{
+		"Idempotency-Key": idemKey,
+	}, createBody)
+	if st != http.StatusCreated {
+		t.Fatalf("create order status=%d body=%s", st, body)
+	}
+	order := decodeOrderJSON(t, body)
+	env.tracker.trackOrders(order.ID)
+
+	// 2. Open SSE tracking stream before any subsequent transition.
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, env.baseURL+"/api/orders/"+order.ID+"/track", nil)
+	if err != nil {
+		t.Fatalf("build SSE request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+cust.Token)
+	sseClient := &http.Client{}
+	resp, err := sseClient.Do(req)
+	if err != nil {
+		t.Fatalf("connect SSE stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("SSE status=%d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("SSE Content-Type=%q, want text/event-stream", ct)
+	}
+
+	evCh := make(chan e2eSSEEvent, 32)
+	errCh := make(chan error, 1)
+	go readE2ESSEStream(resp, evCh, errCh)
+
+	waitEvent := func(desc string, match func(e2eSSEEvent) bool) e2eSSEEvent {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-evCh:
+				if match(ev) {
+					return ev
+				}
+			case err := <-errCh:
+				t.Fatalf("SSE stream ended while waiting for %s: %v", desc, err)
+			case <-deadline:
+				t.Fatalf("timed out waiting for SSE event: %s", desc)
+			}
+		}
+	}
+
+	isStatus := func(want string) func(e2eSSEEvent) bool {
+		return func(ev e2eSSEEvent) bool {
+			if ev.Event != "status" {
+				return false
+			}
+			var p struct {
+				OrderID string `json:"order_id"`
+				Status  string `json:"status"`
+			}
+			return json.Unmarshal([]byte(ev.Data), &p) == nil && p.OrderID == order.ID && p.Status == want
+		}
+	}
+
+	// Snapshot reports PLACED.
+	waitEvent("status PLACED", isStatus("PLACED"))
+
+	// 3. Pay -> ACCEPTED.
+	eventID := fmt.Sprintf("evt-track-%d", time.Now().UnixNano())
+	whBody := []byte(fmt.Sprintf(`{"id":%q,"type":"payment.succeeded","data":{"order_id":%q,"amount":180}}`, eventID, order.ID))
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/payments/webhook", "", map[string]string{
+		"X-Signature": signWebhookHeader(testWebhookSecret, time.Now().Unix(), whBody),
+	}, whBody)
+	assertWebhookOutcome(t, st, body, "APPLIED")
+	waitEvent("status ACCEPTED", isStatus("ACCEPTED"))
+
+	// 4. READY -> dispatch worker offers -> accept.
+	tail := env.streamTail(t)
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/orders/"+order.ID+"/status", rest.Token, nil, []byte(`{"status":"READY"}`))
+	if st != http.StatusOK {
+		t.Fatalf("READY status=%d body=%s", st, body)
+	}
+	msgIDs := env.findOrderStreamMessages(t, tail, order.ID, order.CityID)
+	waitEvent("status READY", isStatus("READY"))
+
+	_, offer := env.waitForOffer(t, actors.Riders, order.ID)
+	env.waitMessagesAcked(t, msgIDs)
+
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/riders/"+rider.ID+"/offers/"+offer.OfferID+"/accept", rider.Token, nil, nil)
+	if st != http.StatusOK {
+		t.Fatalf("accept status=%d body=%s", st, body)
+	}
+	waitEvent("assignment ACTIVE", func(ev e2eSSEEvent) bool {
+		if ev.Event != "assignment" {
+			return false
+		}
+		var p struct {
+			OrderID string `json:"order_id"`
+			RiderID string `json:"rider_id"`
+			Status  string `json:"status"`
+		}
+		return json.Unmarshal([]byte(ev.Data), &p) == nil && p.OrderID == order.ID && p.RiderID == rider.ID && p.Status == "ACTIVE"
+	})
+
+	// 5. Rider sends a real location ping after accept; assert location & eta carry exact pos:.ts.
+	const pingLat, pingLng = 12.9735, 77.5980
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/riders/"+rider.ID+"/location", rider.Token, nil,
+		[]byte(fmt.Sprintf(`{"lat":%v,"lng":%v}`, pingLat, pingLng)))
+	if st != http.StatusNoContent {
+		t.Fatalf("location ping status=%d, want 204; body=%s", st, body)
+	}
+
+	posFields, err := env.rdb.HGetAll(context.Background(), redis.PosKey(rider.ID)).Result()
+	if err != nil {
+		t.Fatalf("HGetAll pos: %v", err)
+	}
+	wantTS, err := strconv.ParseInt(posFields["ts"], 10, 64)
+	if err != nil || wantTS <= 0 {
+		t.Fatalf("invalid pos.ts %q: %v", posFields["ts"], err)
+	}
+
+	waitEvent("location carrying ping ts", func(ev e2eSSEEvent) bool {
+		if ev.Event != "location" {
+			return false
+		}
+		var p struct {
+			OrderID string  `json:"order_id"`
+			RiderID string  `json:"rider_id"`
+			Lat     float64 `json:"lat"`
+			Lng     float64 `json:"lng"`
+			TS      int64   `json:"ts"`
+		}
+		return json.Unmarshal([]byte(ev.Data), &p) == nil &&
+			p.OrderID == order.ID &&
+			p.RiderID == rider.ID &&
+			p.Lat == pingLat &&
+			p.Lng == pingLng &&
+			p.TS == wantTS
+	})
+	waitEvent("eta carrying ping ts", func(ev e2eSSEEvent) bool {
+		if ev.Event != "eta" {
+			return false
+		}
+		var p struct {
+			OrderID    string `json:"order_id"`
+			ETASeconds int    `json:"eta_seconds"`
+			TS         int64  `json:"ts"`
+		}
+		return json.Unmarshal([]byte(ev.Data), &p) == nil &&
+			p.OrderID == order.ID &&
+			p.ETASeconds > 0 &&
+			p.TS == wantTS
+	})
+
+	// 6. PICKED_UP -> status event + ordergeo updated.
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/orders/"+order.ID+"/status", rider.Token, nil, []byte(`{"status":"PICKED_UP"}`))
+	if st != http.StatusOK {
+		t.Fatalf("PICKED_UP status=%d body=%s", st, body)
+	}
+	waitEvent("status PICKED_UP", isStatus("PICKED_UP"))
+
+	// 7. DELIVERED -> status event + assignment COMPLETED + Redis tracking keys cleared.
+	st, _, body = env.doJSON(t, http.MethodPost, "/api/orders/"+order.ID+"/status", rider.Token, nil, []byte(`{"status":"DELIVERED"}`))
+	if st != http.StatusOK {
+		t.Fatalf("DELIVERED status=%d body=%s", st, body)
+	}
+	waitEvent("status DELIVERED", isStatus("DELIVERED"))
+
+	isMember, err := env.rdb.SIsMember(context.Background(), redis.OrdersOfRiderKey(rider.ID), order.ID).Result()
+	if err != nil {
+		t.Fatalf("SIsMember orders_of: %v", err)
+	}
+	if isMember {
+		t.Fatalf("order %s still in orders_of:%s after DELIVERED", order.ID, rider.ID)
+	}
+	geoExists, err := env.rdb.Exists(context.Background(), redis.OrderGeoKey(order.ID)).Result()
+	if err != nil {
+		t.Fatalf("Exists ordergeo: %v", err)
+	}
+	if geoExists != 0 {
+		t.Fatalf("ordergeo:%s still exists after DELIVERED", order.ID)
+	}
+
+	assertCompletedDeliveryState(t, env.pool, order.ID, rider.ID, rest.ID, eventID, 180, "180.00")
 }

@@ -73,11 +73,19 @@ const (
 // Separating committed non-accept outcomes (lazy EXPIRED, CAPACITY revocation)
 // from returned errors ensures postgres.RunInTx commits instead of rolling back.
 type AcceptOfferOutcome struct {
-	Kind      acceptOutcomeKind
-	OfferID   string
-	OrderID   string
-	CityID    string
-	Reenqueue bool
+	Kind         acceptOutcomeKind
+	OfferID      string
+	OrderID      string
+	CityID       string
+	RiderID      string
+	AssignmentID string
+	FencingToken int64
+	OrderStatus  string
+	RestLat      float64
+	RestLng      float64
+	DestLat      float64
+	DestLng      float64
+	Reenqueue    bool
 }
 
 // OfferStore owns all SQL for offers and assignments.
@@ -280,15 +288,18 @@ SELECT EXISTS (SELECT 1 FROM riders WHERE id = $1 AND city_id = $2)`,
 		// 1. Lock order row.
 		var (
 			orderCityID        string
+			restaurantID       string
 			orderStatus        string
 			fencingToken       int64
 			activeAssignmentID *string
+			destLat            float64
+			destLng            float64
 		)
 		if err := tx.QueryRow(ctx, `
-SELECT city_id, status, fencing_token, active_assignment_id
+SELECT city_id, restaurant_id, status, fencing_token, active_assignment_id, delivery_lat, delivery_lng
 FROM orders
 WHERE id = $1
-FOR UPDATE`, orderID).Scan(&orderCityID, &orderStatus, &fencingToken, &activeAssignmentID); err != nil {
+FOR UPDATE`, orderID).Scan(&orderCityID, &restaurantID, &orderStatus, &fencingToken, &activeAssignmentID, &destLat, &destLng); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("%w: %s", ErrOfferNotFound, params.OfferID)
 			}
@@ -456,11 +467,27 @@ WHERE id = $3 AND status = 'READY' AND active_assignment_id IS NULL`,
 			return fmt.Errorf("%w: order %s already assigned or no longer ready", ErrOfferConflict, orderID)
 		}
 
+		// Read immutable restaurant coordinates for post-commit ordergeo:
+		// caching (T20). No row lock is taken on restaurants.
+		var restLat, restLng float64
+		if err := tx.QueryRow(ctx, `SELECT lat, lng FROM restaurants WHERE id = $1`, restaurantID).
+			Scan(&restLat, &restLng); err != nil {
+			return fmt.Errorf("dispatch: lookup restaurant %s coordinates for order %s: %w", restaurantID, orderID, err)
+		}
+
 		outcome = AcceptOfferOutcome{
-			Kind:    acceptOutcomeAccepted,
-			OfferID: params.OfferID,
-			OrderID: orderID,
-			CityID:  orderCityID,
+			Kind:         acceptOutcomeAccepted,
+			OfferID:      params.OfferID,
+			OrderID:      orderID,
+			CityID:       orderCityID,
+			RiderID:      params.RiderID,
+			AssignmentID: assignmentID,
+			FencingToken: newToken,
+			OrderStatus:  orderStatus,
+			RestLat:      restLat,
+			RestLng:      restLng,
+			DestLat:      destLat,
+			DestLng:      destLng,
 		}
 		return nil
 	})

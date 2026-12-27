@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jainprakhar845/tomato/internal/platform/clock"
+	"github.com/jainprakhar845/tomato/internal/tracking"
 	"github.com/jainprakhar845/tomato/internal/types"
 )
 
@@ -43,13 +45,17 @@ type AcceptResult struct {
 	Status  types.OfferStatus
 }
 
+type trackingChannelWriter interface {
+	AddRiderOrder(ctx context.Context, riderID, orderID string, geo tracking.OrderGeo) error
+}
+
 // OfferService manages offer creation, listing, and acceptance.
-//
-// Post-commit pub/sub publishing (events:order:*) is added in T19; Redis
-// orders_of: and ordergeo: tracking writes are added in T20.
 type OfferService struct {
 	store           offerStore
 	enqueuer        DispatchEnqueuer
+	publisher       tracking.Publisher
+	tracking        trackingChannelWriter
+	clock           clock.Clock
 	offerTTL        time.Duration
 	dbLeaseFallback time.Duration
 }
@@ -58,9 +64,31 @@ type OfferService struct {
 func NewOfferService(store offerStore) *OfferService {
 	return &OfferService{
 		store:           store,
+		clock:           clock.System{},
 		offerTTL:        DefaultOfferTTL,
 		dbLeaseFallback: DefaultDBLeaseFallback,
 	}
+}
+
+// WithPublisher configures the post-commit tracking event publisher.
+func (s *OfferService) WithPublisher(p tracking.Publisher) *OfferService {
+	s.publisher = p
+	return s
+}
+
+// WithTracking configures the post-commit Redis tracking channel writer for
+// orders_of: and ordergeo:.
+func (s *OfferService) WithTracking(t trackingChannelWriter) *OfferService {
+	s.tracking = t
+	return s
+}
+
+// WithClock configures the clock used to timestamp published assignment events.
+func (s *OfferService) WithClock(clk clock.Clock) *OfferService {
+	if clk != nil {
+		s.clock = clk
+	}
+	return s
 }
 
 // WithEnqueuer configures the post-commit wake-up enqueuer used when an
@@ -174,7 +202,7 @@ func (s *OfferService) AcceptOffer(ctx context.Context, riderID, callerCityID, o
 
 	switch outcome.Kind {
 	case acceptOutcomeAccepted:
-		// T19 will publish assignment event; T20 will populate orders_of:/ordergeo:.
+		s.recordAcceptedTracking(ctx, outcome)
 		return AcceptResult{
 			OfferID: outcome.OfferID,
 			OrderID: outcome.OrderID,
@@ -186,6 +214,60 @@ func (s *OfferService) AcceptOffer(ctx context.Context, riderID, callerCityID, o
 		return AcceptResult{}, fmt.Errorf("%w: rider %s", ErrCapacityExceeded, riderID)
 	default:
 		return AcceptResult{}, fmt.Errorf("dispatch: unexpected accept outcome %d", outcome.Kind)
+	}
+}
+
+func (s *OfferService) recordAcceptedTracking(ctx context.Context, outcome AcceptOfferOutcome) {
+	if s.tracking == nil && s.publisher == nil {
+		return
+	}
+	postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reenqueueTimeout)
+	defer cancel()
+
+	if s.tracking != nil {
+		err := s.tracking.AddRiderOrder(postCtx, outcome.RiderID, outcome.OrderID, tracking.OrderGeo{
+			RestLat: outcome.RestLat,
+			RestLng: outcome.RestLng,
+			DestLat: outcome.DestLat,
+			DestLng: outcome.DestLng,
+			Status:  outcome.OrderStatus,
+		})
+		if err != nil {
+			log.Printf("dispatch: add tracking keys for order %s rider %s: %v", outcome.OrderID, outcome.RiderID, err)
+		}
+	}
+
+	if s.publisher != nil {
+		rID := outcome.RiderID
+		var assignID *string
+		if outcome.AssignmentID != "" {
+			id := outcome.AssignmentID
+			assignID = &id
+		}
+		var token *int64
+		if outcome.FencingToken > 0 {
+			tok := outcome.FencingToken
+			token = &tok
+		}
+		clk := s.clock
+		if clk == nil {
+			clk = clock.System{}
+		}
+		ev, err := tracking.NewAssignmentEvent(tracking.AssignmentPayload{
+			OrderID:      outcome.OrderID,
+			RiderID:      &rID,
+			Status:       string(types.AssignmentActive),
+			AssignmentID: assignID,
+			FencingToken: token,
+			At:           clk.Now().UTC(),
+		})
+		if err != nil {
+			log.Printf("dispatch: build assignment event for order %s: %v", outcome.OrderID, err)
+			return
+		}
+		if err := s.publisher.PublishEvent(postCtx, outcome.OrderID, ev); err != nil {
+			log.Printf("dispatch: publish assignment event for order %s: %v", outcome.OrderID, err)
+		}
 	}
 }
 

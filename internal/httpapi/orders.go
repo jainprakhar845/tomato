@@ -304,7 +304,6 @@ func (h *ordersHandler) updateStatus(w http.ResponseWriter, r *http.Request) {
 			writeOrderError(w, err)
 			return
 		}
-		// T19 will publish status event; T20 will remove the order from orders_of:.
 		writeJSON(w, http.StatusOK, toOrderResponse(order))
 	default:
 		writeError(w, http.StatusConflict, CodeIllegalTransition, "transition to "+string(target)+" is not allowed")

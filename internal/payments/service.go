@@ -4,15 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jainprakhar845/tomato/internal/platform/clock"
+	"github.com/jainprakhar845/tomato/internal/tracking"
+	"github.com/jainprakhar845/tomato/internal/types"
 )
 
-const maxPaymentAmount = 9999999999.99 // Postgres NUMERIC(12,2) limit
+const (
+	maxPaymentAmount = 9999999999.99 // Postgres NUMERIC(12,2) limit
+	publishTimeout   = 2 * time.Second
+)
 
 // WebhookEvent is the parsed, HTTP-independent representation of a payment
 // webhook payload.
@@ -33,9 +39,16 @@ type paymentStore interface {
 // Service verifies payment webhook signatures and applies verified events.
 type Service struct {
 	store     paymentStore
+	publisher tracking.Publisher
 	secret    string
 	tolerance time.Duration
 	clock     clock.Clock
+}
+
+// WithPublisher configures the post-commit tracking event publisher.
+func (s *Service) WithPublisher(p tracking.Publisher) *Service {
+	s.publisher = p
+	return s
 }
 
 // NewService returns a Service backed by store and secret.
@@ -106,12 +119,32 @@ func (s *Service) ProcessWebhook(ctx context.Context, event WebhookEvent) (strin
 		return "", err
 	}
 
-	return s.store.ApplyPaymentSucceeded(ctx, ApplySucceededParams{
+	outcome, err := s.store.ApplyPaymentSucceeded(ctx, ApplySucceededParams{
 		EventID:    eventID,
 		EventType:  eventType,
 		OrderID:    orderID,
 		AmountText: amountText,
 	})
+	if err != nil {
+		return "", err
+	}
+	if outcome == OutcomeApplied && s.publisher != nil {
+		ev, evErr := tracking.NewStatusEvent(tracking.StatusPayload{
+			OrderID: orderID,
+			Status:  string(types.StatusAccepted),
+			At:      s.clock.Now().UTC(),
+		})
+		if evErr != nil {
+			log.Printf("payments: build accepted status event for order %s: %v", orderID, evErr)
+		} else {
+			pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+			if pubErr := s.publisher.PublishEvent(pubCtx, orderID, ev); pubErr != nil {
+				log.Printf("payments: publish accepted status event for order %s: %v", orderID, pubErr)
+			}
+			cancel()
+		}
+	}
+	return outcome, nil
 }
 
 func validateAndFormatAmount(amount *float64, rawAmount string) (string, error) {

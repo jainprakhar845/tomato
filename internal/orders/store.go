@@ -456,9 +456,39 @@ type CancelOrderParams struct {
 	ActorID string
 }
 
+// RevokedAssignment captures the assignment revoked during CancelOrder so the
+// service can publish the assignment event and clear Redis tracking keys after
+// commit (PLAN §10).
+type RevokedAssignment struct {
+	ID           string
+	RiderID      string
+	FencingToken int64
+}
+
+// CancelOrderResult holds the cancelled order and any active assignment that
+// was revoked in the same transaction.
+type CancelOrderResult struct {
+	Order             types.Order
+	RevokedAssignment *RevokedAssignment
+}
+
 // CancelOrder cancels an order in one transaction following the global lock
 // order (order -> offer -> assignment; docs/PLAN.md §8.1, §8.6) and applies the
-// compensation effects from §4.2:
+// compensation effects from §4.2.
+//
+// AMBIGUITY: A12 (admin cancellation; see docs/ambiguous-not-focused.md).
+// OUT-OF-BRIEF: A2 (cancellation compensation outbox; see docs/ambiguous-not-focused.md).
+func (s *Store) CancelOrder(ctx context.Context, params CancelOrderParams) (types.Order, error) {
+	res, err := s.CancelOrderWithDetails(ctx, params)
+	if err != nil {
+		return types.Order{}, err
+	}
+	return res.Order, nil
+}
+
+// CancelOrderWithDetails cancels an order in one transaction following the
+// global lock order (order -> offer -> assignment; docs/PLAN.md §8.1, §8.6) and
+// returns any assignment revoked in the same transaction:
 //
 //   - PLACED: order becomes CANCELLED with CUSTOMER_REQUEST; no outbox rows.
 //   - ACCEPTED: order becomes CANCELLED; writes RESTAURANT_ORDER_CANCELLED and
@@ -473,7 +503,7 @@ type CancelOrderParams struct {
 //
 // AMBIGUITY: A12 (admin cancellation; see docs/ambiguous-not-focused.md).
 // OUT-OF-BRIEF: A2 (cancellation compensation outbox; see docs/ambiguous-not-focused.md).
-func (s *Store) CancelOrder(ctx context.Context, params CancelOrderParams) (types.Order, error) {
+func (s *Store) CancelOrderWithDetails(ctx context.Context, params CancelOrderParams) (CancelOrderResult, error) {
 	var trigger Trigger
 	switch params.Actor {
 	case ActorCustomer:
@@ -481,10 +511,10 @@ func (s *Store) CancelOrder(ctx context.Context, params CancelOrderParams) (type
 	case ActorAdmin:
 		trigger = TriggerAdminCancel
 	default:
-		return types.Order{}, ErrForbidden
+		return CancelOrderResult{}, ErrForbidden
 	}
 
-	var updated types.Order
+	var result CancelOrderResult
 	err := postgres.RunInTx(ctx, s.pool, func(tx pgx.Tx) error {
 		// 1. Lock the order row first (global lock order: order -> offer -> assignment).
 		var (
@@ -562,11 +592,7 @@ WHERE id = $2 AND status = 'OFFERED'`, string(types.RevokeOrderCancelled), offer
 
 		// 3. Lock and revoke any active assignment (order -> offer -> assignment).
 		var (
-			revokedAssignment *struct {
-				id           string
-				riderID      string
-				fencingToken int64
-			}
+			revokedAssignment  *RevokedAssignment
 			assignID           string
 			assignRiderID      string
 			assignFencingToken int64
@@ -588,14 +614,10 @@ WHERE id = $1 AND status = 'ACTIVE'`, assignID)
 			if tag.RowsAffected() != 1 {
 				return fmt.Errorf("orders: revoke assignment %s affected %d rows, want 1", assignID, tag.RowsAffected())
 			}
-			revokedAssignment = &struct {
-				id           string
-				riderID      string
-				fencingToken int64
-			}{
-				id:           assignID,
-				riderID:      assignRiderID,
-				fencingToken: assignFencingToken,
+			revokedAssignment = &RevokedAssignment{
+				ID:           assignID,
+				RiderID:      assignRiderID,
+				FencingToken: assignFencingToken,
 			}
 		case errors.Is(err, pgx.ErrNoRows):
 		default:
@@ -631,15 +653,15 @@ WHERE id = $1 AND status = 'ACTIVE'`, assignID)
 			}
 
 			if revokedAssignment != nil {
-				if err := insertOutbox(ctx, tx, "rider", revokedAssignment.riderID, "RIDER_ORDER_REVOKED", struct {
+				if err := insertOutbox(ctx, tx, "rider", revokedAssignment.RiderID, "RIDER_ORDER_REVOKED", struct {
 					OrderID      string `json:"order_id"`
 					AssignmentID string `json:"assignment_id"`
 					FencingToken int64  `json:"fencing_token"`
 					CancelReason string `json:"cancel_reason"`
 				}{
 					OrderID:      params.OrderID,
-					AssignmentID: revokedAssignment.id,
-					FencingToken: revokedAssignment.fencingToken,
+					AssignmentID: revokedAssignment.ID,
+					FencingToken: revokedAssignment.FencingToken,
 					CancelReason: string(tr.CancelReason),
 				}); err != nil {
 					return err
@@ -647,13 +669,16 @@ WHERE id = $1 AND status = 'ACTIVE'`, assignID)
 			}
 		}
 
-		updated = order
+		result = CancelOrderResult{
+			Order:             order,
+			RevokedAssignment: revokedAssignment,
+		}
 		return nil
 	})
 	if err != nil {
-		return types.Order{}, err
+		return CancelOrderResult{}, err
 	}
-	return updated, nil
+	return result, nil
 }
 
 func insertOutbox(ctx context.Context, tx pgx.Tx, recipientType, recipientID, eventType string, payload any) error {
