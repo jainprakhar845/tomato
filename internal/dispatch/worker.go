@@ -34,6 +34,13 @@ const (
 	DefaultReadBlock = 1 * time.Second
 	// DefaultErrorBackoff prevents hot spinning when Redis or Postgres fails.
 	DefaultErrorBackoff = 200 * time.Millisecond
+	// DefaultReclaimInterval is the PEL reclaim sweep interval from PLAN §8.7.
+	DefaultReclaimInterval = 30 * time.Second
+	// DefaultReclaimMinIdle is XAUTOCLAIM_MIN_IDLE_MS from PLAN §14.
+	DefaultReclaimMinIdle = 60 * time.Second
+	// DefaultReclaimBatchSize bounds how many pending messages one XAUTOCLAIM
+	// call inspects.
+	DefaultReclaimBatchSize = platformredis.DefaultReclaimBatchSize
 )
 
 // OrderDispatchSnapshot holds the unlocked Postgres read used to validate a
@@ -97,9 +104,7 @@ WHERE o.id = $1`, orderID).Scan(
 // DeferOrder records exponential backoff in dispatch_state (5s, 10s, 20s, 30s
 // cap) and increments attempt (PLAN §8.3 step 5). Upsert ensures direct-SQL
 // orders without a pre-existing dispatch_state row still progress cleanly.
-//
-// Note: automated re-enqueue when next_attempt_at passes is added by the
-// reconciler in T26.
+// Reconciler (reconciler.go) re-enqueues the order once next_attempt_at passes.
 func (s *WorkerStore) DeferOrder(ctx context.Context, orderID string) error {
 	if s == nil || s.pool == nil {
 		return errors.New("dispatch: worker store pool is nil")
@@ -191,6 +196,7 @@ func scanNormalizedRiderIDs(rows pgx.Rows, out map[string]struct{}) error {
 type dispatchQueue interface {
 	EnsureGroup(ctx context.Context, stream, group string) error
 	ReadJobs(ctx context.Context, stream, group, consumer string, count int64, block time.Duration) ([]platformredis.DispatchJob, error)
+	ReclaimJobs(ctx context.Context, stream, group, consumer, start string, minIdle time.Duration, count int64) ([]platformredis.DispatchJob, string, error)
 	Ack(ctx context.Context, stream, group, msgID string) error
 	SearchNearbyRiders(ctx context.Context, cityID string, lat, lng, radiusKm float64) ([]string, error)
 	FilterFreshRiders(ctx context.Context, riderIDs []string) ([]string, error)
@@ -214,45 +220,48 @@ type offerCreator interface {
 // Worker consumes dispatch jobs from Redis, validates orders in Postgres,
 // searches nearby fresh riders (5 km then 10 km) skipping riders in cooldown,
 // and attempts one small CreateOffer transaction per candidate (PLAN §8.3,
-// §8.5, T13, T18).
-//
-// The reconciler (scanning dispatch_state.next_attempt_at) and XAUTOCLAIM
-// arrive in T26.
+// §8.5, §8.7, T13, T18, T26).
 type Worker struct {
-	queue          dispatchQueue
-	store          dispatchSnapshotStore
-	offers         offerCreator
-	stream         string
-	group          string
-	consumerPrefix string
-	workerCount    int
-	radiusKm       float64
-	maxRadiusKm    float64
-	cooldown       time.Duration
-	readBlock      time.Duration
-	errorBackoff   time.Duration
+	queue            dispatchQueue
+	store            dispatchSnapshotStore
+	offers           offerCreator
+	stream           string
+	group            string
+	consumerPrefix   string
+	workerCount      int
+	radiusKm         float64
+	maxRadiusKm      float64
+	cooldown         time.Duration
+	readBlock        time.Duration
+	errorBackoff     time.Duration
+	reclaimInterval  time.Duration
+	reclaimMinIdle   time.Duration
+	reclaimBatchSize int64
 }
 
 // NewWorker returns a Worker configured with default stream, group, radii,
-// cooldown, and concurrency from PLAN §14.
+// cooldown, reclaim settings, and concurrency from PLAN §14.
 func NewWorker(queue dispatchQueue, store dispatchSnapshotStore, offers offerCreator) *Worker {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
 		host = "tomato"
 	}
 	return &Worker{
-		queue:          queue,
-		store:          store,
-		offers:         offers,
-		stream:         platformredis.DispatchReadyStream,
-		group:          platformredis.DispatchConsumerGroup,
-		consumerPrefix: fmt.Sprintf("%s-%d", host, os.Getpid()),
-		workerCount:    DefaultWorkerCount,
-		radiusKm:       DefaultDispatchRadiusKm,
-		maxRadiusKm:    DefaultDispatchRadiusMaxKm,
-		cooldown:       DefaultOfferRetryCooldown,
-		readBlock:      DefaultReadBlock,
-		errorBackoff:   DefaultErrorBackoff,
+		queue:            queue,
+		store:            store,
+		offers:           offers,
+		stream:           platformredis.DispatchReadyStream,
+		group:            platformredis.DispatchConsumerGroup,
+		consumerPrefix:   fmt.Sprintf("%s-%d", host, os.Getpid()),
+		workerCount:      DefaultWorkerCount,
+		radiusKm:         DefaultDispatchRadiusKm,
+		maxRadiusKm:      DefaultDispatchRadiusMaxKm,
+		cooldown:         DefaultOfferRetryCooldown,
+		readBlock:        DefaultReadBlock,
+		errorBackoff:     DefaultErrorBackoff,
+		reclaimInterval:  DefaultReclaimInterval,
+		reclaimMinIdle:   DefaultReclaimMinIdle,
+		reclaimBatchSize: DefaultReclaimBatchSize,
 	}
 }
 
@@ -326,6 +335,115 @@ func (w *Worker) WithErrorBackoff(d time.Duration) *Worker {
 	return w
 }
 
+// WithReclaimInterval configures the PEL reclaim sweep interval (PLAN §8.7).
+// Non-positive values are ignored.
+func (w *Worker) WithReclaimInterval(d time.Duration) *Worker {
+	if d > 0 {
+		w.reclaimInterval = d
+	}
+	return w
+}
+
+// WithReclaimMinIdle configures XAUTOCLAIM_MIN_IDLE_MS (PLAN §14).
+// Non-positive values are ignored.
+func (w *Worker) WithReclaimMinIdle(d time.Duration) *Worker {
+	if d > 0 {
+		w.reclaimMinIdle = d
+	}
+	return w
+}
+
+// WithReclaimBatchSize configures how many pending messages each XAUTOCLAIM
+// call inspects. Non-positive values are ignored.
+func (w *Worker) WithReclaimBatchSize(n int64) *Worker {
+	if n > 0 {
+		w.reclaimBatchSize = n
+	}
+	return w
+}
+
+// ReclaimOnce scans the consumer group's PEL using XAUTOCLAIM for messages
+// idle at least reclaimMinIdle and replays each reclaimed job through
+// ProcessJob. Jobs that fail transiently remain pending for a future reclaim.
+// Missing consumer groups are recreated. It returns how many jobs were
+// reclaimed.
+func (w *Worker) ReclaimOnce(ctx context.Context) (int, error) {
+	if w == nil || w.queue == nil || w.store == nil || w.offers == nil {
+		return 0, errors.New("dispatch: worker dependencies are not configured")
+	}
+	minIdle := w.reclaimMinIdle
+	if minIdle <= 0 {
+		minIdle = DefaultReclaimMinIdle
+	}
+	batchSize := w.reclaimBatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultReclaimBatchSize
+	}
+	consumer := fmt.Sprintf("%s-reclaim", w.consumerPrefix)
+
+	var (
+		reclaimed int
+		errs      []error
+		cursor    = "0-0"
+	)
+	for {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		jobs, next, err := w.queue.ReclaimJobs(ctx, w.stream, w.group, consumer, cursor, minIdle, batchSize)
+		if err != nil {
+			if errors.Is(err, platformredis.ErrNoGroup) {
+				log.Printf("dispatch: reclaimer %s lost group %s/%s, recreating: %v", consumer, w.stream, w.group, err)
+				if ensureErr := w.queue.EnsureGroup(ctx, w.stream, w.group); ensureErr != nil {
+					errs = append(errs, ensureErr)
+				}
+				return reclaimed, errors.Join(errs...)
+			}
+			errs = append(errs, err)
+			return reclaimed, errors.Join(errs...)
+		}
+
+		for _, job := range jobs {
+			reclaimed++
+			if err := w.ProcessJob(ctx, job); err != nil {
+				errs = append(errs, fmt.Errorf("dispatch: replay reclaimed job %s (order %s): %w", job.MessageID, job.OrderID, err))
+			}
+		}
+
+		if next == "" || next == "0-0" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	return reclaimed, errors.Join(errs...)
+}
+
+// RunReclaimer executes ReclaimOnce on reclaimInterval until ctx is cancelled.
+func (w *Worker) RunReclaimer(ctx context.Context) {
+	if w == nil || w.queue == nil || w.store == nil || w.offers == nil {
+		log.Printf("dispatch: worker reclaimer dependencies are not configured")
+		return
+	}
+	interval := w.reclaimInterval
+	if interval <= 0 {
+		interval = DefaultReclaimInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := w.ReclaimOnce(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("dispatch: PEL reclaim sweep: %v", err)
+			}
+		}
+	}
+}
+
 // EnsureGroup ensures the consumer group exists on the configured stream.
 func (w *Worker) EnsureGroup(ctx context.Context) error {
 	if w == nil || w.queue == nil {
@@ -391,7 +509,7 @@ func (w *Worker) runConsumer(ctx context.Context, consumer string) {
 // ProcessJob handles one stream message. It XACKs only once the job is
 // resolved (poison, stale/duplicate, offer created, or deferred with backoff).
 // Transient Redis or Postgres errors return non-nil without XACK so the
-// message stays pending for T26 XAUTOCLAIM.
+// message stays pending for XAUTOCLAIM reclaim (ReclaimOnce).
 func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) error {
 	if w == nil || w.queue == nil || w.store == nil || w.offers == nil {
 		return errors.New("dispatch: worker dependencies are not configured")
@@ -452,7 +570,7 @@ func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) 
 	}
 
 	// No available candidate within maxRadiusKm: record backoff and ACK.
-	// T26's reconciler will re-enqueue once next_attempt_at passes.
+	// The reconciler will re-enqueue once next_attempt_at passes.
 	if err := w.store.DeferOrder(ctx, orderID); err != nil {
 		return err
 	}

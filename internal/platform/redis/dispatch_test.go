@@ -2,6 +2,7 @@ package redis_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -63,8 +64,78 @@ func TestDispatchEnqueuer_EnqueueReady(t *testing.T) {
 	t.Cleanup(func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = client.XDel(cleanCtx, redis.DispatchReadyStream, matchedID).Err()
+		if err := client.XDel(cleanCtx, redis.DispatchReadyStream, matchedID).Err(); err != nil {
+			t.Logf("cleanup xdel: %v", err)
+		}
 	})
+}
+
+func TestDispatchEnqueuer_WithStreamAndReclaimJobs(t *testing.T) {
+	client := testutil.Redis(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream := fmt.Sprintf("dispatch:test:reclaim:%d", time.Now().UnixNano())
+	group := fmt.Sprintf("workers:test:reclaim:%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = client.Del(context.Background(), stream).Err() })
+
+	enq := redis.NewDispatchEnqueuer(client).WithStream(stream)
+	consumer := redis.NewDispatchConsumer(client)
+	if err := consumer.EnsureGroup(ctx, stream, group); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+
+	// Empty stream returns no jobs and cursor "0-0".
+	empty, next, err := consumer.ReclaimJobs(ctx, stream, group, "reclaimer", "0-0", 10*time.Millisecond, 10)
+	if err != nil || len(empty) != 0 || next != "0-0" {
+		t.Fatalf("empty ReclaimJobs = (%v, %q, %v), want ([], \"0-0\", nil)", empty, next, err)
+	}
+
+	if err := enq.EnqueueReady(ctx, "ord-1", "city-1"); err != nil {
+		t.Fatalf("EnqueueReady: %v", err)
+	}
+	read, err := consumer.ReadJobs(ctx, stream, group, "dead-consumer", 1, 50*time.Millisecond)
+	if err != nil || len(read) != 1 {
+		t.Fatalf("ReadJobs = (%+v, %v), want 1", read, err)
+	}
+
+	// Message idle less than minIdle is not reclaimed.
+	early, _, err := consumer.ReclaimJobs(ctx, stream, group, "reclaimer", "0-0", 10*time.Second, 10)
+	if err != nil || len(early) != 0 {
+		t.Fatalf("early ReclaimJobs = (%+v, %v), want 0", early, err)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	reclaimed, next, err := consumer.ReclaimJobs(ctx, stream, group, "reclaimer", "0-0", 25*time.Millisecond, 10)
+	if err != nil {
+		t.Fatalf("ReclaimJobs: %v", err)
+	}
+	if len(reclaimed) != 1 || reclaimed[0].MessageID != read[0].MessageID || reclaimed[0].OrderID != "ord-1" || reclaimed[0].CityID != "city-1" {
+		t.Fatalf("reclaimed = %+v, want %+v", reclaimed, read)
+	}
+	if next != "0-0" {
+		t.Fatalf("next cursor = %q, want \"0-0\"", next)
+	}
+
+	// Failure cases.
+	var nilConsumer *redis.DispatchConsumer
+	if _, _, err := nilConsumer.ReclaimJobs(ctx, stream, group, "r", "0-0", 0, 1); err == nil {
+		t.Fatal("expected error for nil consumer")
+	}
+	if _, _, err := consumer.ReclaimJobs(ctx, "", group, "r", "0-0", 0, 1); err == nil {
+		t.Fatal("expected error for empty stream")
+	}
+	if _, _, err := consumer.ReclaimJobs(ctx, stream, group, "r", "0-0", -time.Second, 1); err == nil {
+		t.Fatal("expected error for negative minIdle")
+	}
+	if _, _, err := consumer.ReclaimJobs(ctx, stream, "missing-group", "r", "0-0", 0, 1); !errors.Is(err, redis.ErrNoGroup) {
+		t.Fatalf("missing group err = %v, want ErrNoGroup", err)
+	}
+	canceled, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, _, err := consumer.ReclaimJobs(canceled, stream, group, "r", "0-0", 0, 1); err == nil {
+		t.Fatal("expected error for cancelled context")
+	}
 }
 
 func TestDispatchEnqueuer_FailureCases(t *testing.T) {

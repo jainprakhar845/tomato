@@ -451,6 +451,9 @@ func (q *errorCountingQueue) ReadJobs(context.Context, string, string, string, i
 	q.mu.Unlock()
 	return nil, errors.New("connection refused")
 }
+func (q *errorCountingQueue) ReclaimJobs(context.Context, string, string, string, string, time.Duration, int64) ([]platformredis.DispatchJob, string, error) {
+	return nil, "0-0", nil
+}
 func (q *errorCountingQueue) Ack(context.Context, string, string, string) error { return nil }
 func (q *errorCountingQueue) SearchNearbyRiders(context.Context, string, float64, float64, float64) ([]string, error) {
 	return nil, nil
@@ -804,4 +807,228 @@ VALUES ($1, $2, 'EXPIRED', now() - interval '5 seconds', now() - interval '5 sec
 	if offeredRider2 != rNear {
 		t.Fatalf("order2 offered rider = %s, want rNear=%s", offeredRider2, rNear)
 	}
+}
+
+// R32: a consumer reads a dispatch job and stops without ACKing; after
+// XAUTOCLAIM_MIN_IDLE_MS elapses, ReclaimOnce reclaims the message via
+// XAUTOCLAIM, replays ProcessJob, offers the order (which can then be
+// accepted), and ACKs the message with zero pending entries remaining.
+func TestWorkerCrash_PELReclaim(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://unused:unused@localhost:5432/unused")
+	t.Setenv("JWT_SECRET", "test-secret")
+	t.Setenv("XAUTOCLAIM_MIN_IDLE_MS", "50")
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	env := newOfferTestEnv(t)
+	rdb := testutil.Redis(t)
+	ctx := context.Background()
+	stream, group := isolatedStreamGroup(t)
+	t.Cleanup(func() { _ = rdb.Del(context.Background(), stream).Err() })
+
+	city := env.seedCity(t, "R32City")
+	rider := env.seedRider(t, city.cityID, 2, true)
+	seedGeoPing(t, rdb, city.cityID, rider, 12.971, 77.59)
+	orderID := env.seedOrder(t, city, "r32-pel", types.StatusReady)
+
+	consumer := platformredis.NewDispatchConsumer(rdb)
+	offerSvc := NewOfferService(NewOfferStore(env.pool))
+	worker := NewWorker(consumer, NewWorkerStore(env.pool), offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithReclaimMinIdle(cfg.XAutoclaimMinIdle)
+	if err := worker.EnsureGroup(ctx); err != nil {
+		t.Fatalf("EnsureGroup: %v", err)
+	}
+
+	// Simulate a crashed consumer: it reads the job and never ACKs.
+	xaddJob(t, rdb, stream, orderID, city.cityID)
+	read, err := consumer.ReadJobs(ctx, stream, group, "crashed-consumer", 1, 50*time.Millisecond)
+	if err != nil || len(read) != 1 {
+		t.Fatalf("ReadJobs = (%+v, %v), want 1", read, err)
+	}
+
+	// Before minIdle: ReclaimOnce must leave the job pending with the original consumer.
+	earlyWorker := NewWorker(consumer, NewWorkerStore(env.pool), offerSvc).
+		WithStream(stream).
+		WithGroup(group).
+		WithReclaimMinIdle(10 * time.Second)
+	n, err := earlyWorker.ReclaimOnce(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("early ReclaimOnce = (%d, %v), want (0, nil)", n, err)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	n, err = worker.ReclaimOnce(ctx)
+	if err != nil {
+		t.Fatalf("ReclaimOnce: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("ReclaimOnce reclaimed = %d, want 1", n)
+	}
+
+	pending, err := rdb.XPending(ctx, stream, group).Result()
+	if err != nil || pending.Count != 0 {
+		t.Fatalf("pending after reclaim = (%+v, %v), want 0", pending, err)
+	}
+
+	var offerID string
+	if err := env.pool.QueryRow(ctx, `SELECT id FROM offers WHERE order_id = $1 AND status = 'OFFERED'`, orderID).Scan(&offerID); err != nil {
+		t.Fatalf("read offer after reclaim: %v", err)
+	}
+	if _, err := offerSvc.AcceptOffer(ctx, rider, city.cityID, offerID); err != nil {
+		t.Fatalf("AcceptOffer after reclaim: %v", err)
+	}
+	var active int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM assignments WHERE order_id = $1 AND status = 'ACTIVE'`, orderID).Scan(&active); err != nil {
+		t.Fatalf("count active assignments: %v", err)
+	}
+	if active != 1 {
+		t.Fatalf("active assignments = %d, want 1", active)
+	}
+}
+
+type scriptedReclaimQueue struct {
+	mu    sync.Mutex
+	calls []string
+	pages []struct {
+		jobs []platformredis.DispatchJob
+		next string
+		err  error
+	}
+	ensuredCount int
+	acked        []string
+}
+
+func (q *scriptedReclaimQueue) EnsureGroup(context.Context, string, string) error {
+	q.mu.Lock()
+	q.ensuredCount++
+	q.mu.Unlock()
+	return nil
+}
+
+func (q *scriptedReclaimQueue) ReadJobs(context.Context, string, string, string, int64, time.Duration) ([]platformredis.DispatchJob, error) {
+	return nil, nil
+}
+
+func (q *scriptedReclaimQueue) ReclaimJobs(_ context.Context, _, _, _, start string, _ time.Duration, _ int64) ([]platformredis.DispatchJob, string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.calls = append(q.calls, start)
+	idx := len(q.calls) - 1
+	if idx >= len(q.pages) {
+		return nil, "0-0", nil
+	}
+	p := q.pages[idx]
+	return p.jobs, p.next, p.err
+}
+
+func (q *scriptedReclaimQueue) Ack(_ context.Context, _, _, msgID string) error {
+	q.mu.Lock()
+	q.acked = append(q.acked, msgID)
+	q.mu.Unlock()
+	return nil
+}
+
+func (q *scriptedReclaimQueue) SearchNearbyRiders(context.Context, string, float64, float64, float64) ([]string, error) {
+	return nil, nil
+}
+
+func (q *scriptedReclaimQueue) FilterFreshRiders(context.Context, []string) ([]string, error) {
+	return nil, nil
+}
+
+func TestWorker_ReclaimOnceFailureCasesAndRunReclaimer(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Nil deps return error.
+	var nilWorker *Worker
+	if _, err := nilWorker.ReclaimOnce(ctx); err == nil {
+		t.Fatal("nil worker ReclaimOnce err = nil, want error")
+	}
+
+	// 2. Empty batch with non-zero cursor continues scanning; transient error
+	// on one reclaimed job returns error without halting later poison job ACK.
+	dbErr := errors.New("transient db error")
+	q := &scriptedReclaimQueue{
+		pages: []struct {
+			jobs []platformredis.DispatchJob
+			next string
+			err  error
+		}{
+			{jobs: nil, next: "100-0"},
+			{
+				jobs: []platformredis.DispatchJob{
+					{MessageID: "101-0", OrderID: "11111111-1111-4111-8111-111111111111", CityID: "22222222-2222-4222-8222-222222222222"},
+					{MessageID: "102-0", OrderID: "not-a-uuid", CityID: "bad"},
+				},
+				next: "0-0",
+			},
+		},
+	}
+	w := NewWorker(q, failingSnapshotStore{err: dbErr}, &stubOfferCreator{})
+	reclaimed, err := w.ReclaimOnce(ctx)
+	if reclaimed != 2 || !errors.Is(err, dbErr) {
+		t.Fatalf("ReclaimOnce = (%d, %v), want (2, dbErr)", reclaimed, err)
+	}
+	if len(q.calls) != 2 || q.calls[0] != "0-0" || q.calls[1] != "100-0" {
+		t.Fatalf("cursors = %v, want [\"0-0\", \"100-0\"]", q.calls)
+	}
+	if len(q.acked) != 1 || q.acked[0] != "102-0" {
+		t.Fatalf("acked = %v, want only poison job 102-0", q.acked)
+	}
+
+	// 3. Repeated cursor guard stops infinite loop.
+	qLoop := &scriptedReclaimQueue{
+		pages: []struct {
+			jobs []platformredis.DispatchJob
+			next string
+			err  error
+		}{
+			{jobs: nil, next: "50-0"},
+			{jobs: nil, next: "50-0"},
+		},
+	}
+	if _, err := NewWorker(qLoop, failingSnapshotStore{}, &stubOfferCreator{}).ReclaimOnce(ctx); err != nil {
+		t.Fatalf("repeated cursor ReclaimOnce err: %v", err)
+	}
+	if len(qLoop.calls) != 2 {
+		t.Fatalf("repeated cursor calls = %v, want 2", qLoop.calls)
+	}
+
+	// 4. ErrNoGroup triggers EnsureGroup recreation.
+	qNoGrp := &scriptedReclaimQueue{
+		pages: []struct {
+			jobs []platformredis.DispatchJob
+			next string
+			err  error
+		}{
+			{err: platformredis.ErrNoGroup},
+		},
+	}
+	if _, err := NewWorker(qNoGrp, failingSnapshotStore{}, &stubOfferCreator{}).ReclaimOnce(ctx); err != nil {
+		t.Fatalf("ErrNoGroup ReclaimOnce err: %v", err)
+	}
+	if qNoGrp.ensuredCount != 1 {
+		t.Fatalf("ensuredCount = %d, want 1", qNoGrp.ensuredCount)
+	}
+
+	// 5. RunReclaimer runs on interval and exits cleanly on cancel.
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	qRun := &scriptedReclaimQueue{}
+	rw := NewWorker(qRun, failingSnapshotStore{}, &stubOfferCreator{}).WithReclaimInterval(25 * time.Millisecond)
+	go func() {
+		rw.RunReclaimer(runCtx)
+		close(done)
+	}()
+	waitForCondition(t, 2*time.Second, "RunReclaimer invokes ReclaimJobs", func() bool {
+		qRun.mu.Lock()
+		defer qRun.mu.Unlock()
+		return len(qRun.calls) >= 1
+	})
+	cancel()
+	<-done
 }

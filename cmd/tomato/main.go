@@ -158,7 +158,9 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 		).
 			WithWorkerCount(workerCount).
 			WithRadii(cfg.DispatchRadiusKm, cfg.DispatchRadiusMaxKm).
-			WithCooldown(cfg.OfferRetryCooldown)
+			WithCooldown(cfg.OfferRetryCooldown).
+			WithReclaimMinIdle(cfg.XAutoclaimMinIdle).
+			WithReclaimInterval(30 * cfg.SweepInterval)
 
 		ensureCtx, cancel := context.WithTimeout(ctx, startupTimeout)
 		err := worker.EnsureGroup(ensureCtx)
@@ -297,12 +299,44 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 			defer sweepWG.Done()
 			offerExpirySweeper.Run(sweepCtx)
 		}()
+		// OUT-OF-BRIEF: A4 (lease expiry revocation and outbox notification).
+		leaseSweeper := dispatch.NewLeaseSweeper(pool, trackingStore, enqueuer).
+			WithInterval(5 * cfg.SweepInterval).
+			WithLeaseTimeout(cfg.AssignmentLease).
+			WithClock(clk).
+			WithPublisher(publisher)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			leaseSweeper.Run(sweepCtx)
+		}()
+		// OUT-OF-BRIEF: A3 (unpaid expiry sweep); AMBIGUITY: A10.
+		unpaidExpirySweeper := dispatch.NewUnpaidExpirySweeper(pool).
+			WithInterval(10 * cfg.SweepInterval).
+			WithPublisher(publisher)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			unpaidExpirySweeper.Run(sweepCtx)
+		}()
+		reconciler := dispatch.NewReconciler(pool, enqueuer).
+			WithInterval(3 * cfg.SweepInterval)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			reconciler.Run(sweepCtx)
+		}()
 		channelRebuildSweeper := dispatch.NewChannelRebuildSweeper(pool, trackingStore).
 			WithInterval(30 * cfg.SweepInterval)
 		sweepWG.Add(1)
 		go func() {
 			defer sweepWG.Done()
 			channelRebuildSweeper.Run(sweepCtx)
+		}()
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			worker.RunReclaimer(sweepCtx)
 		}()
 		sweepWG.Add(1)
 		go func() {

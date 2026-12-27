@@ -21,20 +21,30 @@ type DispatchJob struct {
 	CityID    string
 }
 
-// DispatchEnqueuer publishes READY-order dispatch jobs to the global
-// DispatchReadyStream. The stream is a wake-up signal; Postgres dispatch_state
-// and the reconciler (T26) are the durability guarantee.
+// DispatchEnqueuer publishes READY-order dispatch jobs to a dispatch stream
+// (default DispatchReadyStream). The stream is a wake-up signal; Postgres
+// dispatch_state and the reconciler (T26) are the durability guarantee.
 type DispatchEnqueuer struct {
 	client *goredis.Client
+	stream string
 }
 
-// NewDispatchEnqueuer returns a DispatchEnqueuer backed by client.
+// NewDispatchEnqueuer returns a DispatchEnqueuer backed by client targeting
+// DispatchReadyStream.
 func NewDispatchEnqueuer(client *goredis.Client) *DispatchEnqueuer {
-	return &DispatchEnqueuer{client: client}
+	return &DispatchEnqueuer{client: client, stream: DispatchReadyStream}
 }
 
-// EnqueueReady appends one {order_id, city_id} job to dispatch:ready.
-// It never runs dispatch logic or selects a rider.
+// WithStream overrides the target stream name (used by isolated tests).
+func (e *DispatchEnqueuer) WithStream(stream string) *DispatchEnqueuer {
+	if e != nil && strings.TrimSpace(stream) != "" {
+		e.stream = stream
+	}
+	return e
+}
+
+// EnqueueReady appends one {order_id, city_id} job to the configured stream
+// (default dispatch:ready). It never runs dispatch logic or selects a rider.
 func (e *DispatchEnqueuer) EnqueueReady(ctx context.Context, orderID, cityID string) error {
 	if e == nil || e.client == nil {
 		return fmt.Errorf("redis: dispatch enqueuer client is nil")
@@ -42,14 +52,18 @@ func (e *DispatchEnqueuer) EnqueueReady(ctx context.Context, orderID, cityID str
 	if strings.TrimSpace(orderID) == "" || strings.TrimSpace(cityID) == "" {
 		return fmt.Errorf("redis: order_id and city_id are required to enqueue dispatch job")
 	}
+	stream := e.stream
+	if strings.TrimSpace(stream) == "" {
+		stream = DispatchReadyStream
+	}
 	if err := e.client.XAdd(ctx, &goredis.XAddArgs{
-		Stream: DispatchReadyStream,
+		Stream: stream,
 		Values: map[string]any{
 			"order_id": orderID,
 			"city_id":  cityID,
 		},
 	}).Err(); err != nil {
-		return fmt.Errorf("redis: xadd %s for order %s: %w", DispatchReadyStream, orderID, err)
+		return fmt.Errorf("redis: xadd %s for order %s: %w", stream, orderID, err)
 	}
 	return nil
 }
@@ -119,6 +133,58 @@ func (c *DispatchConsumer) ReadJobs(ctx context.Context, stream, group, consumer
 		}
 	}
 	return jobs, nil
+}
+
+// DefaultReclaimBatchSize bounds how many pending messages one XAUTOCLAIM
+// call inspects.
+const DefaultReclaimBatchSize int64 = 100
+
+// ReclaimJobs reclaims pending messages idle for at least minIdle via
+// XAUTOCLAIM, returning the reclaimed jobs and the next cursor ("0-0" when a
+// scan pass completes). It wraps ErrNoGroup when the stream or group is
+// missing.
+func (c *DispatchConsumer) ReclaimJobs(ctx context.Context, stream, group, consumer, start string, minIdle time.Duration, count int64) ([]DispatchJob, string, error) {
+	if c == nil || c.client == nil {
+		return nil, "", fmt.Errorf("redis: dispatch consumer client is nil")
+	}
+	if strings.TrimSpace(stream) == "" || strings.TrimSpace(group) == "" || strings.TrimSpace(consumer) == "" {
+		return nil, "", fmt.Errorf("redis: stream, group, and consumer are required")
+	}
+	if minIdle < 0 {
+		return nil, "", fmt.Errorf("redis: minIdle must be non-negative, got %v", minIdle)
+	}
+	if strings.TrimSpace(start) == "" {
+		start = "0-0"
+	}
+	if count <= 0 {
+		count = DefaultReclaimBatchSize
+	}
+	msgs, next, err := c.client.XAutoClaim(ctx, &goredis.XAutoClaimArgs{
+		Stream:   stream,
+		Group:    group,
+		Consumer: consumer,
+		MinIdle:  minIdle,
+		Start:    start,
+		Count:    count,
+	}).Result()
+	if err != nil {
+		if errors.Is(err, goredis.Nil) {
+			return nil, "0-0", nil
+		}
+		if strings.Contains(err.Error(), "NOGROUP") {
+			return nil, "", fmt.Errorf("%w: %s/%s: %v", ErrNoGroup, stream, group, err)
+		}
+		return nil, "", fmt.Errorf("redis: xautoclaim %s/%s: %w", stream, group, err)
+	}
+	jobs := make([]DispatchJob, 0, len(msgs))
+	for _, msg := range msgs {
+		jobs = append(jobs, DispatchJob{
+			MessageID: msg.ID,
+			OrderID:   stringField(msg.Values, "order_id"),
+			CityID:    stringField(msg.Values, "city_id"),
+		})
+	}
+	return jobs, next, nil
 }
 
 // Ack acknowledges one message in the consumer group.
