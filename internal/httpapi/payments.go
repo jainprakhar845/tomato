@@ -60,7 +60,8 @@ func (h *paymentsHandler) webhook(w http.ResponseWriter, r *http.Request) {
 	eventType := strings.TrimSpace(req.Type)
 	orderID := strings.TrimSpace(req.Data.OrderID)
 	rawAmount := ""
-	if eventType == payments.EventPaymentSucceeded {
+	switch eventType {
+	case payments.EventPaymentSucceeded:
 		if !isValidUUID(orderID) {
 			writeError(w, http.StatusBadRequest, CodeValidationError, "data.order_id must be a valid UUID")
 			return
@@ -71,6 +72,11 @@ func (h *paymentsHandler) webhook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawAmount = trimmedAmount
+	case payments.EventPaymentFailed:
+		if !isValidUUID(orderID) {
+			writeError(w, http.StatusBadRequest, CodeValidationError, "data.order_id must be a valid UUID")
+			return
+		}
 	}
 
 	outcome, err := h.svc.ProcessWebhook(r.Context(), payments.WebhookEvent{
@@ -131,12 +137,6 @@ func writeWebhookError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, CodeUnauthorized, err.Error())
 	case errors.Is(err, payments.ErrValidation):
 		writeError(w, http.StatusBadRequest, CodeValidationError, err.Error())
-	case errors.Is(err, payments.ErrUnsupportedType):
-		writeError(w, http.StatusBadRequest, CodeValidationError, err.Error())
-	case errors.Is(err, payments.ErrOrderNotFound):
-		writeError(w, http.StatusNotFound, CodeNotFound, "order not found")
-	case errors.Is(err, payments.ErrIllegalState):
-		writeError(w, http.StatusConflict, CodeIllegalTransition, err.Error())
 	default:
 		log.Printf("payments: webhook error: %v", err)
 		writeError(w, http.StatusInternalServerError, codeInternalError, "internal server error")

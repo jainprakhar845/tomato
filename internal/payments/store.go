@@ -17,39 +17,36 @@ import (
 
 // Webhook outcome strings returned in {"received":true,"outcome":"..."} (PLAN §9).
 const (
-	OutcomeApplied   = "APPLIED"
-	OutcomeDuplicate = "DUPLICATE"
+	OutcomeApplied         = "APPLIED"
+	OutcomePaymentFailed   = "PAYMENT_FAILED"
+	OutcomeOrphanOrder     = "ORPHAN_ORDER"
+	OutcomeIllegalState    = "ILLEGAL_STATE"
+	OutcomeUnsupportedType = "UNSUPPORTED_TYPE"
+	OutcomeDuplicate       = "DUPLICATE"
 )
 
 // Event type strings.
 const (
 	EventPaymentSucceeded = "payment.succeeded"
+	EventPaymentFailed    = "payment.failed"
 )
 
-// Processing errors returned by T11.
-//
-// In T11, genuinely new (non-duplicate) events that are not payment.succeeded
-// on a PLACED order are rejected without persisting ILLEGAL_STATE,
-// ORPHAN_ORDER, or UNSUPPORTED_TYPE. T21 replaces these with persisted 200
-// outcomes and adds payment.failed cancellation.
+// Processing errors returned by the payments package.
 var (
-	ErrValidation      = errors.New("invalid webhook event")
-	ErrOrderNotFound   = errors.New("order not found")
-	ErrIllegalState    = errors.New("order is not in PLACED state")
-	ErrUnsupportedType = errors.New("unsupported webhook event type")
+	ErrValidation = errors.New("invalid webhook event")
 )
 
 var errDuplicateEvent = errors.New("duplicate webhook event")
 
-// ApplySucceededParams holds the validated fields of a payment.succeeded event.
-type ApplySucceededParams struct {
+// ApplyEventParams holds the validated fields of a verified webhook event.
+type ApplyEventParams struct {
 	EventID    string
 	EventType  string
 	OrderID    string
 	AmountText string
 }
 
-// Store persists payment webhook events, payments, order acceptance, and
+// Store persists payment webhook events, payments, order transitions, and
 // restaurant outbox notifications in Postgres.
 type Store struct {
 	pool   *pgxpool.Pool
@@ -61,50 +58,68 @@ func NewStore(pool *pgxpool.Pool, orderStore *orders.Store) *Store {
 	return &Store{pool: pool, orders: orderStore}
 }
 
-// ApplyPaymentSucceeded processes a verified webhook event in one transaction
+// ApplyWebhookEvent processes a verified webhook event in one transaction
 // following the global lock order (order row locked FOR UPDATE first):
 //
-//  1. Lock the order row (FOR UPDATE).
-//  2. Insert the webhook_events row. A unique violation (23505) means another
-//     delivery of the same event already committed: roll back, increment
-//     duplicate_count in a separate transaction, and return OutcomeDuplicate.
-//     Inserting before rejecting a non-PLACED order ensures concurrent
-//     replays (R4) always report DUPLICATE after the winner moves the order to
-//     ACCEPTED.
-//  3. Reject unsupported event types and non-PLACED orders (rolled back until
-//     T21 persists UNSUPPORTED_TYPE / ILLEGAL_STATE / payment.failed).
-//  4. Insert payments with exact NUMERIC(12,2) amount_matches (A7).
-//  5. Transition orders PLACED -> ACCEPTED via orders.Store.TransitionStatusTx.
-//  6. Insert RESTAURANT_ORDER_RECEIVED into notifications_outbox (A1).
-func (s *Store) ApplyPaymentSucceeded(ctx context.Context, params ApplySucceededParams) (string, error) {
+//  1. For payment.succeeded and payment.failed, lock the order row (FOR UPDATE)
+//     if it exists. Unsupported event types skip locking orders so events with
+//     missing or non-UUID order_id are always recorded as UNSUPPORTED_TYPE.
+//  2. Decide the outcome from the event type and order state.
+//  3. Insert the webhook_events row with that outcome (storing NULL when
+//     order_id is empty). A unique violation (23505) means another delivery of
+//     the same event already committed: roll back, increment duplicate_count in
+//     a separate transaction, and return OutcomeDuplicate.
+//  4. Apply the state change for APPLIED or PAYMENT_FAILED only; no-op
+//     outcomes (ORPHAN_ORDER, ILLEGAL_STATE, UNSUPPORTED_TYPE) make no other
+//     writes.
+//
+// OUT-OF-BRIEF: A1 (RESTAURANT_ORDER_RECEIVED outbox on ACCEPTED),
+// A3 (payment.failed cancellation and recorded non-applied outcomes),
+// A7 (amount_matches comparison without blocking acceptance).
+// AMBIGUITY: A10 (payment.failed uses CANCELLED with cancel_reason PAYMENT_FAILED).
+func (s *Store) ApplyWebhookEvent(ctx context.Context, params ApplyEventParams) (string, error) {
 	if s == nil || s.pool == nil || s.orders == nil {
 		return "", errors.New("payments: store is not configured")
 	}
 
+	var outcome string
 	err := postgres.RunInTx(ctx, s.pool, func(tx pgx.Tx) error {
 		var (
 			restaurantID string
 			status       string
 			orderTotal   string
 		)
-		if err := tx.QueryRow(ctx, `
+
+		switch params.EventType {
+		case EventPaymentSucceeded, EventPaymentFailed:
+			err := tx.QueryRow(ctx, `
 SELECT restaurant_id, status, total::text
 FROM orders
 WHERE id = $1
-FOR UPDATE`, params.OrderID).Scan(&restaurantID, &status, &orderTotal); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("%w: %s", ErrOrderNotFound, params.OrderID)
+FOR UPDATE`, params.OrderID).Scan(&restaurantID, &status, &orderTotal)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				outcome = OutcomeOrphanOrder
+			case err != nil:
+				return fmt.Errorf("payments: lock order %s: %w", params.OrderID, err)
+			case status != string(types.StatusPlaced):
+				outcome = OutcomeIllegalState
+			case params.EventType == EventPaymentSucceeded:
+				outcome = OutcomeApplied
+			default:
+				outcome = OutcomePaymentFailed
 			}
-			return fmt.Errorf("payments: lock order %s: %w", params.OrderID, err)
+		default:
+			outcome = OutcomeUnsupportedType
 		}
 
 		if _, err := tx.Exec(ctx, `
 INSERT INTO webhook_events (event_id, type, order_id, outcome)
-VALUES ($1, $2, $3, $4)`,
+VALUES ($1, $2, NULLIF($3, ''), $4)`,
 			params.EventID,
 			params.EventType,
 			params.OrderID,
-			OutcomeApplied,
+			outcome,
 		); err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -113,51 +128,63 @@ VALUES ($1, $2, $3, $4)`,
 			return fmt.Errorf("payments: insert webhook event %s: %w", params.EventID, err)
 		}
 
-		if params.EventType != EventPaymentSucceeded {
-			return fmt.Errorf("%w: %s", ErrUnsupportedType, params.EventType)
-		}
-		if status != string(types.StatusPlaced) {
-			return fmt.Errorf("%w: order %s is %s", ErrIllegalState, params.OrderID, status)
-		}
-
-		// OUT-OF-BRIEF: A7 (record amount_matches without blocking acceptance; see docs/ambiguous-not-focused.md).
-		if _, err := tx.Exec(ctx, `
+		switch outcome {
+		case OutcomeApplied:
+			// OUT-OF-BRIEF: A7 (record amount_matches without blocking acceptance; see docs/ambiguous-not-focused.md).
+			if _, err := tx.Exec(ctx, `
 INSERT INTO payments (event_id, order_id, amount, amount_matches)
 VALUES ($1, $2, $3::numeric, ($3::numeric = $4::numeric))`,
-			params.EventID,
-			params.OrderID,
-			params.AmountText,
-			orderTotal,
-		); err != nil {
-			return fmt.Errorf("payments: insert payment %s: %w", params.EventID, err)
-		}
+				params.EventID,
+				params.OrderID,
+				params.AmountText,
+				orderTotal,
+			); err != nil {
+				return fmt.Errorf("payments: insert payment %s: %w", params.EventID, err)
+			}
 
-		if _, err := s.orders.TransitionStatusTx(ctx, tx, orders.TransitionParams{
-			OrderID: params.OrderID,
-			From:    types.StatusPlaced,
-			To:      types.StatusAccepted,
-		}); err != nil {
-			return fmt.Errorf("payments: accept order %s: %w", params.OrderID, err)
-		}
+			if _, err := s.orders.TransitionStatusTx(ctx, tx, orders.TransitionParams{
+				OrderID: params.OrderID,
+				From:    types.StatusPlaced,
+				To:      types.StatusAccepted,
+			}); err != nil {
+				return fmt.Errorf("payments: accept order %s: %w", params.OrderID, err)
+			}
 
-		// OUT-OF-BRIEF: A1 (notify restaurant on ACCEPTED via outbox; see docs/ambiguous-not-focused.md).
-		payload, err := json.Marshal(struct {
-			OrderID string `json:"order_id"`
-			EventID string `json:"event_id"`
-		}{
-			OrderID: params.OrderID,
-			EventID: params.EventID,
-		})
-		if err != nil {
-			return fmt.Errorf("payments: marshal outbox payload: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `
+			// OUT-OF-BRIEF: A1 (notify restaurant on ACCEPTED via outbox; see docs/ambiguous-not-focused.md).
+			payload, err := json.Marshal(struct {
+				OrderID string `json:"order_id"`
+				EventID string `json:"event_id"`
+			}{
+				OrderID: params.OrderID,
+				EventID: params.EventID,
+			})
+			if err != nil {
+				return fmt.Errorf("payments: marshal outbox payload: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
 INSERT INTO notifications_outbox (recipient_type, recipient_id, type, payload)
 VALUES ('restaurant', $1, 'RESTAURANT_ORDER_RECEIVED', $2::jsonb)`,
-			restaurantID,
-			string(payload),
-		); err != nil {
-			return fmt.Errorf("payments: insert outbox row for order %s: %w", params.OrderID, err)
+				restaurantID,
+				string(payload),
+			); err != nil {
+				return fmt.Errorf("payments: insert outbox row for order %s: %w", params.OrderID, err)
+			}
+
+		case OutcomePaymentFailed:
+			// OUT-OF-BRIEF: A3 (payment.failed cancels PLACED orders with no compensation).
+			// AMBIGUITY: A10 (uses CANCELLED with cancel_reason PAYMENT_FAILED).
+			tr, ok := orders.FindTransition(types.StatusPlaced, types.StatusCancelled, orders.ActorSystem, orders.TriggerPaymentFailed)
+			if !ok {
+				return fmt.Errorf("payments: missing transition for %s", orders.TriggerPaymentFailed)
+			}
+			if _, err := s.orders.TransitionStatusTx(ctx, tx, orders.TransitionParams{
+				OrderID:      params.OrderID,
+				From:         tr.From,
+				To:           tr.To,
+				CancelReason: tr.CancelReason,
+			}); err != nil {
+				return fmt.Errorf("payments: cancel order %s on payment failure: %w", params.OrderID, err)
+			}
 		}
 
 		return nil
@@ -171,7 +198,7 @@ VALUES ('restaurant', $1, 'RESTAURANT_ORDER_RECEIVED', $2::jsonb)`,
 	if err != nil {
 		return "", err
 	}
-	return OutcomeApplied, nil
+	return outcome, nil
 }
 
 func (s *Store) incrementDuplicateCount(ctx context.Context, eventID string) error {

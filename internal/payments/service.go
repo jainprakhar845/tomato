@@ -33,7 +33,7 @@ type WebhookEvent struct {
 }
 
 type paymentStore interface {
-	ApplyPaymentSucceeded(ctx context.Context, params ApplySucceededParams) (string, error)
+	ApplyWebhookEvent(ctx context.Context, params ApplyEventParams) (string, error)
 }
 
 // Service verifies payment webhook signatures and applies verified events.
@@ -88,11 +88,8 @@ func (s *Service) Verify(header string, rawBody []byte) error {
 }
 
 // ProcessWebhook validates event fields and delegates persistence to the store.
-//
-// In T11, only payment.succeeded on a PLACED order (plus duplicate event_id
-// detection) is persisted. Unsupported types, missing orders, and non-PLACED
-// orders return errors until T21 adds their persisted 200 outcomes and
-// payment.failed handling.
+// After commit, it publishes a tracking status event for APPLIED (ACCEPTED)
+// and PAYMENT_FAILED (CANCELLED with cancel_reason PAYMENT_FAILED) only.
 func (s *Service) ProcessWebhook(ctx context.Context, event WebhookEvent) (string, error) {
 	if s == nil || s.store == nil {
 		return "", errors.New("payments: service is not configured")
@@ -107,19 +104,27 @@ func (s *Service) ProcessWebhook(ctx context.Context, event WebhookEvent) (strin
 	if eventType == "" {
 		return "", fmt.Errorf("%w: type is required", ErrValidation)
 	}
-	if eventType != EventPaymentSucceeded {
-		return "", fmt.Errorf("%w: %s", ErrUnsupportedType, eventType)
-	}
-	if orderID == "" {
-		return "", fmt.Errorf("%w: data.order_id is required", ErrValidation)
+
+	var (
+		amountText string
+		err        error
+	)
+	switch eventType {
+	case EventPaymentSucceeded:
+		if orderID == "" {
+			return "", fmt.Errorf("%w: data.order_id is required", ErrValidation)
+		}
+		amountText, err = validateAndFormatAmount(event.Amount, event.RawAmount)
+		if err != nil {
+			return "", err
+		}
+	case EventPaymentFailed:
+		if orderID == "" {
+			return "", fmt.Errorf("%w: data.order_id is required", ErrValidation)
+		}
 	}
 
-	amountText, err := validateAndFormatAmount(event.Amount, event.RawAmount)
-	if err != nil {
-		return "", err
-	}
-
-	outcome, err := s.store.ApplyPaymentSucceeded(ctx, ApplySucceededParams{
+	outcome, err := s.store.ApplyWebhookEvent(ctx, ApplyEventParams{
 		EventID:    eventID,
 		EventType:  eventType,
 		OrderID:    orderID,
@@ -128,23 +133,36 @@ func (s *Service) ProcessWebhook(ctx context.Context, event WebhookEvent) (strin
 	if err != nil {
 		return "", err
 	}
-	if outcome == OutcomeApplied && s.publisher != nil {
-		ev, evErr := tracking.NewStatusEvent(tracking.StatusPayload{
-			OrderID: orderID,
-			Status:  string(types.StatusAccepted),
-			At:      s.clock.Now().UTC(),
-		})
-		if evErr != nil {
-			log.Printf("payments: build accepted status event for order %s: %v", orderID, evErr)
-		} else {
-			pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
-			if pubErr := s.publisher.PublishEvent(pubCtx, orderID, ev); pubErr != nil {
-				log.Printf("payments: publish accepted status event for order %s: %v", orderID, pubErr)
-			}
-			cancel()
-		}
+
+	switch outcome {
+	case OutcomeApplied:
+		s.publishStatus(ctx, orderID, types.StatusAccepted, nil)
+	case OutcomePaymentFailed:
+		reason := string(types.CancelPaymentFailed)
+		s.publishStatus(ctx, orderID, types.StatusCancelled, &reason)
 	}
 	return outcome, nil
+}
+
+func (s *Service) publishStatus(ctx context.Context, orderID string, status types.OrderStatus, cancelReason *string) {
+	if s.publisher == nil {
+		return
+	}
+	ev, evErr := tracking.NewStatusEvent(tracking.StatusPayload{
+		OrderID:      orderID,
+		Status:       string(status),
+		CancelReason: cancelReason,
+		At:           s.clock.Now().UTC(),
+	})
+	if evErr != nil {
+		log.Printf("payments: build %s status event for order %s: %v", status, orderID, evErr)
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishTimeout)
+	defer cancel()
+	if pubErr := s.publisher.PublishEvent(pubCtx, orderID, ev); pubErr != nil {
+		log.Printf("payments: publish %s status event for order %s: %v", status, orderID, pubErr)
+	}
 }
 
 func validateAndFormatAmount(amount *float64, rawAmount string) (string, error) {
