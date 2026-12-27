@@ -40,7 +40,16 @@ const (
 	shutdownTimeout = 10 * time.Second
 	// readHeaderTimeout bounds how long a client may take to send headers.
 	readHeaderTimeout = 10 * time.Second
+
+	roleAll    = "all"
+	roleAPI    = "api"
+	roleWorker = "worker"
 )
+
+type serveOptions struct {
+	role    string
+	workers int
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -51,10 +60,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("tomato", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	migrateOnly := flags.Bool("migrate", false, "apply database migrations and exit")
+	role := flags.String("role", roleAll, "process role: all, api, or worker")
+	workers := flags.Int("workers", 0, "dispatch consumer concurrency (0 uses WORKER_COUNT)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+	if !isValidRole(*role) {
+		fmt.Fprintf(stderr, "tomato: invalid --role %q (want all, api, or worker)\n", *role)
+		return 2
+	}
+	if *workers < 0 {
+		fmt.Fprintf(stderr, "tomato: --workers must be non-negative, got %d\n", *workers)
 		return 2
 	}
 
@@ -69,18 +88,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := serve(ctx, stdout); err != nil {
+	if err := serveWithOptions(ctx, stdout, serveOptions{role: *role, workers: *workers}); err != nil {
 		fmt.Fprintf(stderr, "tomato: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-// serve is the normal startup path. It refuses to start when a dependency is
-// unreachable or a migration fails, so the process never runs without
-// Postgres and Redis. Once ready it serves the HTTP API until ctx is
-// cancelled, then shuts the server down gracefully.
+func isValidRole(role string) bool {
+	return role == roleAll || role == roleAPI || role == roleWorker
+}
+
+// serve is the normal all-in-one startup path.
 func serve(ctx context.Context, stdout io.Writer) error {
+	return serveWithOptions(ctx, stdout, serveOptions{role: roleAll})
+}
+
+// serveWithOptions verifies Postgres and Redis, applies migrations, and runs
+// the selected role (all, api, or worker) until ctx is cancelled.
+func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) error {
+	if opts.role == "" {
+		opts.role = roleAll
+	}
+	if !isValidRole(opts.role) {
+		return fmt.Errorf("invalid role %q", opts.role)
+	}
+	if opts.workers < 0 {
+		return fmt.Errorf("workers must be non-negative, got %d", opts.workers)
+	}
+
 	cfg, pool, client, err := startup(ctx)
 	if err != nil {
 		return err
@@ -88,63 +124,120 @@ func serve(ctx context.Context, stdout io.Writer) error {
 	defer client.Close()
 	defer pool.Close()
 
+	runAPI := opts.role == roleAll || opts.role == roleAPI
+	runWorker := opts.role == roleAll || opts.role == roleWorker
+
 	clk := clock.System{}
-	authn := auth.NewService(cfg.JWTSecret, clk)
-	router := httpapi.NewRouter(authn)
-	orderStore := orders.NewStore(pool)
-	orderSvc := orders.NewService(orderStore).
-		WithPaymentTimeout(cfg.PaymentTimeout).
-		WithClock(clk)
-	router.RegisterOrders(orderSvc, redis.NewDispatchEnqueuer(client))
-	paymentSvc := payments.NewService(payments.NewStore(pool, orderStore), cfg.WebhookSecret).
-		WithTolerance(cfg.WebhookTolerance).
-		WithClock(clk)
-	router.RegisterPayments(paymentSvc)
-	riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
-	riderSvc := riders.NewService(riders.NewStore(pool), riderLocations).
-		WithClock(clk)
-	router.RegisterRiders(riderSvc)
-	if cfg.EvalEnabled {
-		evalSvc := eval.NewService(eval.NewStore(pool), authn, riderLocations).WithClock(clk)
-		router.RegisterEval(evalSvc)
-	}
+	enqueuer := redis.NewDispatchEnqueuer(client)
+	offerSvc := dispatch.NewOfferService(dispatch.NewOfferStore(pool)).
+		WithOfferTTL(cfg.OfferTTL).
+		WithDBLeaseFallback(cfg.AssignmentDBLeaseFallback).
+		WithEnqueuer(enqueuer)
 
-	server := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           router,
-		ReadHeaderTimeout: readHeaderTimeout,
-	}
-	listener, err := net.Listen("tcp", cfg.HTTPAddr)
-	if err != nil {
-		return fmt.Errorf("http: listen %s: %w", cfg.HTTPAddr, err)
-	}
-
-	serveErr := make(chan error, 1)
-	go func() {
-		err := server.Serve(listener)
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+	var (
+		worker      *dispatch.Worker
+		workerCount int
+	)
+	if runWorker {
+		workerCount = cfg.WorkerCount
+		if opts.workers > 0 {
+			workerCount = opts.workers
 		}
-		serveErr <- err
-	}()
+		worker = dispatch.NewWorker(
+			redis.NewDispatchConsumer(client),
+			dispatch.NewWorkerStore(pool),
+			offerSvc,
+		).
+			WithWorkerCount(workerCount).
+			WithRadii(cfg.DispatchRadiusKm, cfg.DispatchRadiusMaxKm)
 
-	// OUT-OF-BRIEF: A1 (no-op outbox delivery sweep; see docs/ambiguous-not-focused.md).
-	sweepCtx, cancelSweeps := context.WithCancel(ctx)
-	var sweepWG sync.WaitGroup
-	outboxSweeper := dispatch.NewOutboxSweeper(pool, dispatch.NoopSender{}).
-		WithInterval(5 * cfg.SweepInterval)
-	sweepWG.Add(1)
-	go func() {
-		defer sweepWG.Done()
-		outboxSweeper.Run(sweepCtx)
-	}()
-	defer func() {
-		cancelSweeps()
-		sweepWG.Wait()
-	}()
+		ensureCtx, cancel := context.WithTimeout(ctx, startupTimeout)
+		err := worker.EnsureGroup(ensureCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("dispatch: ensure consumer group: %w", err)
+		}
+	}
 
-	// The dispatch worker (T13) starts here in a later task.
-	fmt.Fprintf(stdout, "tomato: ready (postgres and redis connected, migrations current, listening on %s)\n", listener.Addr())
+	var (
+		server   *http.Server
+		listener net.Listener
+		serveErr chan error
+	)
+	if runAPI {
+		authn := auth.NewService(cfg.JWTSecret, clk)
+		router := httpapi.NewRouter(authn)
+		orderStore := orders.NewStore(pool)
+		orderSvc := orders.NewService(orderStore).
+			WithPaymentTimeout(cfg.PaymentTimeout).
+			WithClock(clk)
+		router.RegisterOrders(orderSvc, enqueuer)
+		paymentSvc := payments.NewService(payments.NewStore(pool, orderStore), cfg.WebhookSecret).
+			WithTolerance(cfg.WebhookTolerance).
+			WithClock(clk)
+		router.RegisterPayments(paymentSvc)
+		riderLocations := redis.NewRiderLocationStore(client).WithPingTTL(cfg.RiderOffline)
+		riderSvc := riders.NewService(riders.NewStore(pool), riderLocations).
+			WithClock(clk)
+		router.RegisterRiders(riderSvc)
+		router.RegisterOffers(offerSvc)
+		if cfg.EvalEnabled {
+			evalSvc := eval.NewService(eval.NewStore(pool), authn, riderLocations).WithClock(clk)
+			router.RegisterEval(evalSvc)
+		}
+
+		server = &http.Server{
+			Addr:              cfg.HTTPAddr,
+			Handler:           router,
+			ReadHeaderTimeout: readHeaderTimeout,
+		}
+		listener, err = net.Listen("tcp", cfg.HTTPAddr)
+		if err != nil {
+			return fmt.Errorf("http: listen %s: %w", cfg.HTTPAddr, err)
+		}
+
+		serveErr = make(chan error, 1)
+		go func() {
+			err := server.Serve(listener)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			serveErr <- err
+		}()
+	}
+
+	if runWorker {
+		// OUT-OF-BRIEF: A1 (no-op outbox delivery sweep; see docs/ambiguous-not-focused.md).
+		sweepCtx, cancelSweeps := context.WithCancel(ctx)
+		var sweepWG sync.WaitGroup
+		outboxSweeper := dispatch.NewOutboxSweeper(pool, dispatch.NoopSender{}).
+			WithInterval(5 * cfg.SweepInterval)
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			outboxSweeper.Run(sweepCtx)
+		}()
+		sweepWG.Add(1)
+		go func() {
+			defer sweepWG.Done()
+			worker.Run(sweepCtx)
+		}()
+		defer func() {
+			cancelSweeps()
+			sweepWG.Wait()
+		}()
+	}
+
+	if runAPI {
+		fmt.Fprintf(stdout, "tomato: ready (postgres and redis connected, migrations current, role=%s, listening on %s)\n", opts.role, listener.Addr())
+	} else {
+		fmt.Fprintf(stdout, "tomato: ready (postgres and redis connected, migrations current, role=%s, workers=%d)\n", opts.role, workerCount)
+	}
+
+	if !runAPI {
+		<-ctx.Done()
+		return nil
+	}
 
 	select {
 	case err := <-serveErr:

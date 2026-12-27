@@ -618,7 +618,7 @@ func TestStore_GetByID_AssignedRiderVisibility(t *testing.T) {
 		}
 	})
 
-	t.Run("completed assignment leaves AssignedRiderID nil until T14 decides", func(t *testing.T) {
+	t.Run("completed assignment leaves AssignedRiderID nil (T14 decision)", func(t *testing.T) {
 		order := createPlacedOrder(t, svc, actors, "vis-completed")
 		attachAssignment(t, pool, order.ID, riderID, "COMPLETED", true)
 		got, err := store.GetByID(ctx, order.ID)
@@ -870,4 +870,656 @@ func TestStore_MarkReady_ConcurrentRace(t *testing.T) {
 	if dsCount != 1 {
 		t.Fatalf("dispatch_state count = %d, want 1", dsCount)
 	}
+}
+
+func makeReadyAssignedOrder(t *testing.T, pool *pgxpool.Pool, svc *Service, actors seededActors, riderID, key string) (types.Order, string) {
+	t.Helper()
+	ctx := context.Background()
+	order := createPlacedOrder(t, svc, actors, key)
+	if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'READY', accepted_at = now(), ready_at = now() WHERE id = $1`, order.ID); err != nil {
+		t.Fatalf("set READY: %v", err)
+	}
+	aid := attachAssignment(t, pool, order.ID, riderID, "ACTIVE", true)
+	return order, aid
+}
+
+func TestStore_RiderTransition_PickupAndDeliverLifecycle(t *testing.T) {
+	pool := newMigratedPool(t)
+	actors := seedActors(t, pool, "RiderLifecycleCity")
+	riderID := seedRider(t, pool, actors.cityID)
+	store := NewStore(pool)
+	svc := NewService(store)
+	ctx := context.Background()
+
+	order, aid := makeReadyAssignedOrder(t, pool, svc, actors, riderID, "rt-life-1")
+
+	pickedUp, err := store.RiderTransition(ctx, RiderTransitionParams{
+		OrderID:     order.ID,
+		From:        types.StatusReady,
+		To:          types.StatusPickedUp,
+		RiderID:     riderID,
+		RiderCityID: actors.cityID,
+	})
+	if err != nil {
+		t.Fatalf("PICKED_UP: %v", err)
+	}
+	if pickedUp.Status != types.StatusPickedUp || pickedUp.PickedUpAt == nil || pickedUp.DeliveredAt != nil {
+		t.Fatalf("unexpected pickedUp order: status=%s picked_up_at=%v delivered_at=%v", pickedUp.Status, pickedUp.PickedUpAt, pickedUp.DeliveredAt)
+	}
+	if pickedUp.AssignedRiderID == nil || *pickedUp.AssignedRiderID != riderID {
+		t.Fatalf("pickedUp.AssignedRiderID = %v, want %s", pickedUp.AssignedRiderID, riderID)
+	}
+	if pickedUp.FencingToken != 1 {
+		t.Fatalf("pickedUp.FencingToken = %d, want 1 (unchanged)", pickedUp.FencingToken)
+	}
+
+	var assignStatus string
+	var assignEnded *time.Time
+	if err := pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &assignEnded); err != nil {
+		t.Fatalf("query assignment after PICKED_UP: %v", err)
+	}
+	if assignStatus != "ACTIVE" || assignEnded != nil {
+		t.Fatalf("assignment after PICKED_UP = (%s, %v), want (ACTIVE, nil)", assignStatus, assignEnded)
+	}
+
+	delivered, err := store.RiderTransition(ctx, RiderTransitionParams{
+		OrderID:     order.ID,
+		From:        types.StatusPickedUp,
+		To:          types.StatusDelivered,
+		RiderID:     riderID,
+		RiderCityID: actors.cityID,
+	})
+	if err != nil {
+		t.Fatalf("DELIVERED: %v", err)
+	}
+	if delivered.Status != types.StatusDelivered || delivered.DeliveredAt == nil || delivered.PickedUpAt == nil {
+		t.Fatalf("unexpected delivered order: status=%s picked_up_at=%v delivered_at=%v", delivered.Status, delivered.PickedUpAt, delivered.DeliveredAt)
+	}
+	if !delivered.PickedUpAt.Equal(*pickedUp.PickedUpAt) {
+		t.Fatalf("picked_up_at changed on DELIVERED: %v -> %v", *pickedUp.PickedUpAt, *delivered.PickedUpAt)
+	}
+	if delivered.UpdatedAt.Before(pickedUp.UpdatedAt) {
+		t.Fatalf("updated_at moved backward: %v < %v", delivered.UpdatedAt, pickedUp.UpdatedAt)
+	}
+	if delivered.AssignedRiderID != nil {
+		t.Fatalf("delivered.AssignedRiderID = %v, want nil (T14 decision)", *delivered.AssignedRiderID)
+	}
+	if delivered.ActiveAssignmentID == nil || *delivered.ActiveAssignmentID != aid {
+		t.Fatalf("delivered.ActiveAssignmentID = %v, want %s (kept per §4.4)", delivered.ActiveAssignmentID, aid)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &assignEnded); err != nil {
+		t.Fatalf("query assignment after DELIVERED: %v", err)
+	}
+	if assignStatus != "COMPLETED" || assignEnded == nil {
+		t.Fatalf("assignment after DELIVERED = (%s, %v), want (COMPLETED, non-nil)", assignStatus, assignEnded)
+	}
+
+	// Duplicate DELIVERED / PICKED_UP from the delivering rider reports ErrIllegalTransition,
+	// while another rider still gets ErrRiderNotAssigned without learning status.
+	otherRider := seedRider(t, pool, actors.cityID)
+	if _, err := store.RiderTransition(ctx, RiderTransitionParams{
+		OrderID:     order.ID,
+		From:        types.StatusReady,
+		To:          types.StatusPickedUp,
+		RiderID:     riderID,
+		RiderCityID: actors.cityID,
+	}); !errors.Is(err, ErrIllegalTransition) {
+		t.Fatalf("delivering rider PICKED_UP post-DELIVERED err = %v, want ErrIllegalTransition", err)
+	}
+	if _, err := store.RiderTransition(ctx, RiderTransitionParams{
+		OrderID:     order.ID,
+		From:        types.StatusPickedUp,
+		To:          types.StatusDelivered,
+		RiderID:     otherRider,
+		RiderCityID: actors.cityID,
+	}); !errors.Is(err, ErrRiderNotAssigned) {
+		t.Fatalf("other rider DELIVERED post-DELIVERED err = %v, want ErrRiderNotAssigned", err)
+	}
+
+	// Verify GetOrder post-DELIVERED read policy: rider forbidden, others allowed.
+	if _, err := svc.GetOrder(ctx, order.ID, ActorRider, riderID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("rider GetOrder post-DELIVERED err = %v, want ErrForbidden", err)
+	}
+	for _, tc := range []struct {
+		actor ActorKind
+		id    string
+	}{
+		{ActorCustomer, actors.customerID},
+		{ActorRestaurant, actors.restaurantID},
+		{ActorAdmin, "admin-id"},
+	} {
+		got, err := svc.GetOrder(ctx, order.ID, tc.actor, tc.id)
+		if err != nil {
+			t.Fatalf("%s GetOrder post-DELIVERED: %v", tc.actor, err)
+		}
+		if got.Status != types.StatusDelivered || got.AssignedRiderID != nil {
+			t.Fatalf("%s GetOrder post-DELIVERED = (%s, %v), want (DELIVERED, nil)", tc.actor, got.Status, got.AssignedRiderID)
+		}
+	}
+}
+
+func TestStore_RiderTransition_FailureCases(t *testing.T) {
+	pool := newMigratedPool(t)
+	cityA := seedActors(t, pool, "RiderFailCityA")
+	cityB := seedActors(t, pool, "RiderFailCityB")
+	rider1 := seedRider(t, pool, cityA.cityID)
+	rider2 := seedRider(t, pool, cityA.cityID)
+	store := NewStore(pool)
+	svc := NewService(store)
+	ctx := context.Background()
+
+	t.Run("unsupported transition pairs rejected", func(t *testing.T) {
+		for _, tc := range []struct{ from, to types.OrderStatus }{
+			{types.StatusPlaced, types.StatusAccepted},
+			{types.StatusAccepted, types.StatusReady},
+			{types.StatusPlaced, types.StatusPickedUp},
+			{types.StatusReady, types.StatusDelivered},
+			{types.StatusPickedUp, types.StatusCancelled},
+		} {
+			_, err := store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     "99999999-9999-4999-8999-999999999999",
+				From:        tc.from,
+				To:          tc.to,
+				RiderID:     rider1,
+				RiderCityID: cityA.cityID,
+			})
+			if !errors.Is(err, ErrIllegalTransition) {
+				t.Fatalf("(%s -> %s) err = %v, want ErrIllegalTransition", tc.from, tc.to, err)
+			}
+		}
+	})
+
+	t.Run("unknown rider returns ErrRiderNotFound", func(t *testing.T) {
+		order, _ := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-unknown-rider")
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     "88888888-8888-4888-8888-888888888888",
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotFound) {
+			t.Fatalf("err = %v, want ErrRiderNotFound", err)
+		}
+	})
+
+	t.Run("mismatched rider city claim returns ErrRiderNotFound", func(t *testing.T) {
+		order, _ := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-wrong-city-claim")
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider1,
+			RiderCityID: cityB.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotFound) {
+			t.Fatalf("err = %v, want ErrRiderNotFound", err)
+		}
+	})
+
+	t.Run("unknown order returns ErrOrderNotFound", func(t *testing.T) {
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     "99999999-9999-4999-8999-999999999999",
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider1,
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrOrderNotFound) {
+			t.Fatalf("err = %v, want ErrOrderNotFound", err)
+		}
+	})
+
+	t.Run("cross-city order returns ErrRiderNotAssigned", func(t *testing.T) {
+		orderB, _ := makeReadyAssignedOrder(t, pool, svc, cityB, rider1, "rf-cross-city-order")
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     orderB.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider1,
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotAssigned) {
+			t.Fatalf("err = %v, want ErrRiderNotAssigned", err)
+		}
+	})
+
+	t.Run("order without active assignment returns ErrRiderNotAssigned", func(t *testing.T) {
+		order := createPlacedOrder(t, svc, cityA, "rf-no-assign")
+		if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'READY' WHERE id = $1`, order.ID); err != nil {
+			t.Fatalf("set READY: %v", err)
+		}
+		for _, tc := range []struct{ from, to types.OrderStatus }{
+			{types.StatusReady, types.StatusPickedUp},
+			{types.StatusPickedUp, types.StatusDelivered},
+		} {
+			_, err := store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        tc.from,
+				To:          tc.to,
+				RiderID:     rider1,
+				RiderCityID: cityA.cityID,
+			})
+			if !errors.Is(err, ErrRiderNotAssigned) {
+				t.Fatalf("(%s -> %s) err = %v, want ErrRiderNotAssigned", tc.from, tc.to, err)
+			}
+		}
+	})
+
+	t.Run("unassigned rider on PLACED order gets ErrRiderNotAssigned without leaking status", func(t *testing.T) {
+		order := createPlacedOrder(t, svc, cityA, "rf-no-leak")
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider1,
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotAssigned) {
+			t.Fatalf("err = %v, want ErrRiderNotAssigned", err)
+		}
+	})
+
+	t.Run("assignment owned by another rider returns ErrRiderNotAssigned", func(t *testing.T) {
+		order, _ := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-other-rider")
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider2,
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotAssigned) {
+			t.Fatalf("err = %v, want ErrRiderNotAssigned", err)
+		}
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if got.Status != types.StatusReady || got.PickedUpAt != nil {
+			t.Fatalf("order mutated: status=%s picked_up_at=%v", got.Status, got.PickedUpAt)
+		}
+	})
+
+	t.Run("revoked and completed assignments fail fence", func(t *testing.T) {
+		for _, st := range []string{"REVOKED", "COMPLETED"} {
+			order := createPlacedOrder(t, svc, cityA, "rf-assign-"+st)
+			if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'READY' WHERE id = $1`, order.ID); err != nil {
+				t.Fatalf("set READY: %v", err)
+			}
+			attachAssignment(t, pool, order.ID, rider1, st, true)
+			_, err := store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusReady,
+				To:          types.StatusPickedUp,
+				RiderID:     rider1,
+				RiderCityID: cityA.cityID,
+			})
+			if !errors.Is(err, ErrRiderNotAssigned) {
+				t.Fatalf("status=%s err = %v, want ErrRiderNotAssigned", st, err)
+			}
+		}
+	})
+
+	t.Run("reassigned rider 1 fails fence while rider 2 succeeds", func(t *testing.T) {
+		order, aid1 := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-reassigned")
+		if _, err := pool.Exec(ctx, `UPDATE assignments SET status = 'REVOKED', ended_at = now() WHERE id = $1`, aid1); err != nil {
+			t.Fatalf("revoke aid1: %v", err)
+		}
+		attachAssignment(t, pool, order.ID, rider2, "ACTIVE", true)
+
+		_, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider1,
+			RiderCityID: cityA.cityID,
+		})
+		if !errors.Is(err, ErrRiderNotAssigned) {
+			t.Fatalf("stale rider1 err = %v, want ErrRiderNotAssigned", err)
+		}
+		got, err := store.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     rider2,
+			RiderCityID: cityA.cityID,
+		})
+		if err != nil {
+			t.Fatalf("rider2 PICKED_UP: %v", err)
+		}
+		if got.Status != types.StatusPickedUp {
+			t.Fatalf("status = %s, want PICKED_UP", got.Status)
+		}
+	})
+
+	for _, status := range []types.OrderStatus{
+		types.StatusPlaced,
+		types.StatusAccepted,
+		types.StatusPickedUp,
+		types.StatusDelivered,
+		types.StatusCancelled,
+	} {
+		t.Run("illegal source status for PICKED_UP/"+string(status), func(t *testing.T) {
+			order, _ := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-pu-"+string(status))
+			if _, err := pool.Exec(ctx, `UPDATE orders SET status = $1 WHERE id = $2`, string(status), order.ID); err != nil {
+				t.Fatalf("set status %s: %v", status, err)
+			}
+			_, err := store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusReady,
+				To:          types.StatusPickedUp,
+				RiderID:     rider1,
+				RiderCityID: cityA.cityID,
+			})
+			if !errors.Is(err, ErrIllegalTransition) {
+				t.Fatalf("err = %v, want ErrIllegalTransition", err)
+			}
+			got, err := store.GetByID(ctx, order.ID)
+			if err != nil {
+				t.Fatalf("GetByID: %v", err)
+			}
+			if got.Status != status || got.PickedUpAt != nil {
+				t.Fatalf("order mutated: status=%s picked_up_at=%v", got.Status, got.PickedUpAt)
+			}
+		})
+	}
+
+	for _, status := range []types.OrderStatus{
+		types.StatusPlaced,
+		types.StatusAccepted,
+		types.StatusReady,
+		types.StatusDelivered,
+		types.StatusCancelled,
+	} {
+		t.Run("illegal source status for DELIVERED/"+string(status), func(t *testing.T) {
+			order, aid := makeReadyAssignedOrder(t, pool, svc, cityA, rider1, "rf-del-"+string(status))
+			if _, err := pool.Exec(ctx, `UPDATE orders SET status = $1 WHERE id = $2`, string(status), order.ID); err != nil {
+				t.Fatalf("set status %s: %v", status, err)
+			}
+			_, err := store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusPickedUp,
+				To:          types.StatusDelivered,
+				RiderID:     rider1,
+				RiderCityID: cityA.cityID,
+			})
+			if !errors.Is(err, ErrIllegalTransition) {
+				t.Fatalf("err = %v, want ErrIllegalTransition", err)
+			}
+			got, err := store.GetByID(ctx, order.ID)
+			if err != nil {
+				t.Fatalf("GetByID: %v", err)
+			}
+			if got.Status != status || got.DeliveredAt != nil {
+				t.Fatalf("order mutated: status=%s delivered_at=%v", got.Status, got.DeliveredAt)
+			}
+			var assignStatus string
+			if err := pool.QueryRow(ctx, `SELECT status FROM assignments WHERE id = $1`, aid).Scan(&assignStatus); err != nil {
+				t.Fatalf("query assignment: %v", err)
+			}
+			if assignStatus != "ACTIVE" {
+				t.Fatalf("assignment status mutated to %s, want ACTIVE", assignStatus)
+			}
+		})
+	}
+
+	t.Run("assignment completion failure rolls back DELIVERED transition", func(t *testing.T) {
+		rbPool := newMigratedPool(t)
+		rbActors := seedActors(t, rbPool, "RiderRollbackCity")
+		rbRider := seedRider(t, rbPool, rbActors.cityID)
+		rbStore := NewStore(rbPool)
+		rbSvc := NewService(rbStore)
+
+		order, aid := makeReadyAssignedOrder(t, rbPool, rbSvc, rbActors, rbRider, "rf-del-rollback")
+		if _, err := rbPool.Exec(ctx, `UPDATE orders SET status = 'PICKED_UP', picked_up_at = now() WHERE id = $1`, order.ID); err != nil {
+			t.Fatalf("set PICKED_UP: %v", err)
+		}
+		if _, err := rbPool.Exec(ctx, `
+			ALTER TABLE assignments
+			ADD CONSTRAINT assignments_reject_completed CHECK (status <> 'COMPLETED')`); err != nil {
+			t.Fatalf("add assignments failure constraint: %v", err)
+		}
+
+		if _, err := rbStore.RiderTransition(ctx, RiderTransitionParams{
+			OrderID:     order.ID,
+			From:        types.StatusPickedUp,
+			To:          types.StatusDelivered,
+			RiderID:     rbRider,
+			RiderCityID: rbActors.cityID,
+		}); err == nil {
+			t.Fatal("RiderTransition DELIVERED error = nil, want assignment update failure")
+		}
+		got, err := rbStore.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID after rollback: %v", err)
+		}
+		if got.Status != types.StatusPickedUp || got.DeliveredAt != nil {
+			t.Fatalf("order after rollback = (status=%s, delivered_at=%v), want (PICKED_UP, nil)", got.Status, got.DeliveredAt)
+		}
+		var assignStatus string
+		var endedAt *time.Time
+		if err := rbPool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &endedAt); err != nil {
+			t.Fatalf("query assignment after rollback: %v", err)
+		}
+		if assignStatus != "ACTIVE" || endedAt != nil {
+			t.Fatalf("assignment after rollback = (%s, %v), want (ACTIVE, nil)", assignStatus, endedAt)
+		}
+	})
+}
+
+func TestStore_RiderTransition_ConcurrentRaces(t *testing.T) {
+	pool := newMigratedPool(t)
+	actors := seedActors(t, pool, "RiderRaceCity")
+	rider1 := seedRider(t, pool, actors.cityID)
+	rider2 := seedRider(t, pool, actors.cityID)
+	store := NewStore(pool)
+	svc := NewService(store)
+	ctx := context.Background()
+
+	t.Run("duplicate parallel PICKED_UP allows exactly one", func(t *testing.T) {
+		order, _ := makeReadyAssignedOrder(t, pool, svc, actors, rider1, "rr-dup-pu")
+		const n = 6
+		start := make(chan struct{})
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, errs[idx] = store.RiderTransition(ctx, RiderTransitionParams{
+					OrderID:     order.ID,
+					From:        types.StatusReady,
+					To:          types.StatusPickedUp,
+					RiderID:     rider1,
+					RiderCityID: actors.cityID,
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		var okCount, illegalCount int
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				okCount++
+			case errors.Is(err, ErrIllegalTransition):
+				illegalCount++
+			default:
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if okCount != 1 || illegalCount != n-1 {
+			t.Fatalf("okCount=%d illegalCount=%d, want 1 and %d", okCount, illegalCount, n-1)
+		}
+	})
+
+	t.Run("assigned vs unassigned parallel PICKED_UP", func(t *testing.T) {
+		order, _ := makeReadyAssignedOrder(t, pool, svc, actors, rider1, "rr-vs-unassigned")
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[0] = store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusReady,
+				To:          types.StatusPickedUp,
+				RiderID:     rider1,
+				RiderCityID: actors.cityID,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[1] = store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusReady,
+				To:          types.StatusPickedUp,
+				RiderID:     rider2,
+				RiderCityID: actors.cityID,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if errs[0] != nil {
+			t.Fatalf("assigned rider1 error = %v, want nil", errs[0])
+		}
+		if !errors.Is(errs[1], ErrRiderNotAssigned) {
+			t.Fatalf("unassigned rider2 error = %v, want ErrRiderNotAssigned", errs[1])
+		}
+	})
+
+	t.Run("duplicate parallel DELIVERED allows exactly one and completes assignment", func(t *testing.T) {
+		order, aid := makeReadyAssignedOrder(t, pool, svc, actors, rider1, "rr-dup-del")
+		if _, err := pool.Exec(ctx, `UPDATE orders SET status = 'PICKED_UP', picked_up_at = now() WHERE id = $1`, order.ID); err != nil {
+			t.Fatalf("set PICKED_UP: %v", err)
+		}
+
+		const n = 6
+		start := make(chan struct{})
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				_, errs[idx] = store.RiderTransition(ctx, RiderTransitionParams{
+					OrderID:     order.ID,
+					From:        types.StatusPickedUp,
+					To:          types.StatusDelivered,
+					RiderID:     rider1,
+					RiderCityID: actors.cityID,
+				})
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		var okCount, illegalCount int
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				okCount++
+			case errors.Is(err, ErrIllegalTransition):
+				illegalCount++
+			default:
+				t.Fatalf("unexpected error: %v", err)
+			}
+		}
+		if okCount != 1 || illegalCount != n-1 {
+			t.Fatalf("okCount=%d illegalCount=%d, want 1 and %d", okCount, illegalCount, n-1)
+		}
+		var assignStatus string
+		var endedAt *time.Time
+		if err := pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid).Scan(&assignStatus, &endedAt); err != nil {
+			t.Fatalf("query assignment: %v", err)
+		}
+		if assignStatus != "COMPLETED" || endedAt == nil {
+			t.Fatalf("assignment = (%s, %v), want (COMPLETED, non-nil)", assignStatus, endedAt)
+		}
+	})
+
+	t.Run("rider1 PICKED_UP racing with revoke and reassign to rider2", func(t *testing.T) {
+		order, aid1 := makeReadyAssignedOrder(t, pool, svc, actors, rider1, "rr-swap-race")
+		start := make(chan struct{})
+		var (
+			pickupErr error
+			swapErr   error
+			swapped   bool
+			wg        sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, pickupErr = store.RiderTransition(ctx, RiderTransitionParams{
+				OrderID:     order.ID,
+				From:        types.StatusReady,
+				To:          types.StatusPickedUp,
+				RiderID:     rider1,
+				RiderCityID: actors.cityID,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			swapErr = postgres.RunInTx(ctx, pool, func(tx pgx.Tx) error {
+				var status string
+				var activeAID *string
+				if err := tx.QueryRow(ctx, `SELECT status, active_assignment_id FROM orders WHERE id = $1 FOR UPDATE`, order.ID).Scan(&status, &activeAID); err != nil {
+					return err
+				}
+				if status != "READY" || activeAID == nil || *activeAID != aid1 {
+					return nil
+				}
+				if _, err := tx.Exec(ctx, `UPDATE assignments SET status = 'REVOKED', ended_at = now() WHERE id = $1 AND status = 'ACTIVE'`, aid1); err != nil {
+					return err
+				}
+				var aid2 string
+				if err := tx.QueryRow(ctx, `
+					INSERT INTO assignments (order_id, rider_id, fencing_token, status, lease_expires_at)
+					VALUES ($1, $2, 2, 'ACTIVE', now() + interval '5 minutes')
+					RETURNING id`, order.ID, rider2).Scan(&aid2); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(ctx, `UPDATE orders SET active_assignment_id = $1, fencing_token = 2 WHERE id = $2`, aid2, order.ID); err != nil {
+					return err
+				}
+				swapped = true
+				return nil
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if swapErr != nil {
+			t.Fatalf("swap tx error: %v", swapErr)
+		}
+		got, err := store.GetByID(ctx, order.ID)
+		if err != nil {
+			t.Fatalf("GetByID: %v", err)
+		}
+		if swapped {
+			if !errors.Is(pickupErr, ErrRiderNotAssigned) {
+				t.Fatalf("swap won so rider1 pickupErr = %v, want ErrRiderNotAssigned", pickupErr)
+			}
+			if got.Status != types.StatusReady || got.AssignedRiderID == nil || *got.AssignedRiderID != rider2 {
+				t.Fatalf("swap won but order = (status=%s, rider=%v), want (READY, %s)", got.Status, got.AssignedRiderID, rider2)
+			}
+		} else {
+			if pickupErr != nil {
+				t.Fatalf("pickup won so pickupErr = %v, want nil", pickupErr)
+			}
+			if got.Status != types.StatusPickedUp || got.AssignedRiderID == nil || *got.AssignedRiderID != rider1 {
+				t.Fatalf("pickup won but order = (status=%s, rider=%v), want (PICKED_UP, %s)", got.Status, got.AssignedRiderID, rider1)
+			}
+		}
+	})
 }

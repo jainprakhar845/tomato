@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	migrations "github.com/jainprakhar845/tomato/db/migrations"
 	"github.com/jainprakhar845/tomato/internal/auth"
+	"github.com/jainprakhar845/tomato/internal/dispatch"
 	"github.com/jainprakhar845/tomato/internal/orders"
 	"github.com/jainprakhar845/tomato/internal/platform/postgres"
 	"github.com/jainprakhar845/tomato/internal/platform/redis"
@@ -639,11 +641,11 @@ func TestGetOrder_AuthorizationMatrixAndPayload(t *testing.T) {
 		requireErrorEnvelope(t, rec, http.StatusForbidden, CodeForbidden)
 	})
 
-	// Completed assignment currently revokes rider read access (explicitly tracked for T14).
+	// Completed assignment revokes rider read access (explicit T14 decision).
 	if _, err := env.pool.Exec(ctx, `UPDATE assignments SET status = 'COMPLETED' WHERE id = $1`, assignmentID); err != nil {
 		t.Fatalf("complete assignment: %v", err)
 	}
-	t.Run("completed rider forbidden until T14 decides", func(t *testing.T) {
+	t.Run("completed rider forbidden (T14 decision)", func(t *testing.T) {
 		rec := getOrderReq(env.router, riderTok, orderID)
 		requireErrorEnvelope(t, rec, http.StatusForbidden, CodeForbidden)
 	})
@@ -974,8 +976,8 @@ func TestUpdateOrderStatus_AuthAndTransitionFailures(t *testing.T) {
 		})
 	}
 
-	for _, target := range []string{"PLACED", "ACCEPTED", "PICKED_UP", "DELIVERED", "CANCELLED", "CANCEL"} {
-		t.Run("unsupported target status in T08/"+target, func(t *testing.T) {
+	for _, target := range []string{"PLACED", "ACCEPTED", "CANCELLED", "CANCEL"} {
+		t.Run("unsupported target status/"+target, func(t *testing.T) {
 			rec := postOrderStatus(env.router, restTok, acceptedID, fmt.Sprintf(`{"status":%q}`, target))
 			requireErrorEnvelope(t, rec, http.StatusConflict, CodeIllegalTransition)
 			assertNoDS(t, acceptedID)
@@ -983,6 +985,22 @@ func TestUpdateOrderStatus_AuthAndTransitionFailures(t *testing.T) {
 				t.Fatalf("unexpected stream job enqueued for %s: %d", acceptedID, len(jobs))
 			}
 		})
+	}
+
+	for _, target := range []string{"PICKED_UP", "DELIVERED"} {
+		for _, tc := range []struct {
+			name  string
+			token string
+		}{
+			{"customer", a.custToken},
+			{"restaurant", restTok},
+			{"admin", adminTok},
+		} {
+			t.Run("forbidden/"+target+"/"+tc.name, func(t *testing.T) {
+				rec := postOrderStatus(env.router, tc.token, acceptedID, fmt.Sprintf(`{"status":%q}`, target))
+				requireErrorEnvelope(t, rec, http.StatusForbidden, CodeForbidden)
+			})
+		}
 	}
 
 	t.Run("unknown order UUID returns 404", func(t *testing.T) {
@@ -1013,4 +1031,369 @@ func TestUpdateOrderStatus_AuthAndTransitionFailures(t *testing.T) {
 			requireErrorEnvelope(t, rec, http.StatusBadRequest, CodeValidationError)
 		})
 	}
+}
+
+func seedRiderWithCapacity(t *testing.T, env orderTestEnv, cityID string, capacity int) (string, string) {
+	t.Helper()
+	var riderID string
+	if err := env.pool.QueryRow(context.Background(), `
+INSERT INTO riders (city_id, capacity, is_online) VALUES ($1, $2, true) RETURNING id`,
+		cityID, capacity).Scan(&riderID); err != nil {
+		t.Fatalf("seed rider (cap=%d): %v", capacity, err)
+	}
+	return riderID, issueTestToken(t, env.auth, riderID, auth.RoleRider, cityID)
+}
+
+func createOfferAndAccept(t *testing.T, env orderTestEnv, orderID, cityID, riderID, riderTok string) string {
+	t.Helper()
+	offerStore := dispatch.NewOfferStore(env.pool)
+	offerSvc := dispatch.NewOfferService(offerStore)
+	env.router.RegisterOffers(offerSvc)
+	offer, err := offerStore.CreateOffer(context.Background(), dispatch.CreateOfferParams{
+		OrderID:        orderID,
+		ExpectedCityID: cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	rec := postAcceptOffer(env.router, riderTok, riderID, offer.ID)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("accept offer status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var aid string
+	if err := env.pool.QueryRow(context.Background(), `SELECT active_assignment_id FROM orders WHERE id = $1`, orderID).Scan(&aid); err != nil {
+		t.Fatalf("query active_assignment_id: %v", err)
+	}
+	return aid
+}
+
+func TestUpdateOrderStatus_RiderPickupAndDeliverLifecycle(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "RiderHTTPLifeCity")
+	restTok := issueTestToken(t, env.auth, a.restaurantID, auth.RoleRestaurant, a.cityID)
+	adminTok := issueTestToken(t, env.auth, auth.AdminSubjectID, auth.RoleAdmin, "")
+	riderID, riderTok := seedRiderWithCapacity(t, env, a.cityID, 1)
+	ctx := context.Background()
+
+	// Create order 1 -> ACCEPTED -> READY -> offer -> accept.
+	createRec := postOrder(env.router, a.custToken, "rider-life-1", fmt.Sprintf(`{"restaurant_id":%q,"lat":12.97,"lng":77.59,"total":145.5}`, a.restaurantID))
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create order status = %d, want 201", createRec.Code)
+	}
+	order1ID := decodeOrderBody(t, createRec)["id"].(string)
+	if _, err := env.pool.Exec(ctx, `UPDATE orders SET status = 'ACCEPTED', accepted_at = now() WHERE id = $1`, order1ID); err != nil {
+		t.Fatalf("accept order1: %v", err)
+	}
+	if rec := postOrderStatus(env.router, restTok, order1ID, `{"status":"READY"}`); rec.Code != http.StatusOK {
+		t.Fatalf("READY order1 status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	offerStore := dispatch.NewOfferStore(env.pool)
+	offerSvc := dispatch.NewOfferService(offerStore)
+	env.router.RegisterOffers(offerSvc)
+	offer1, err := offerStore.CreateOffer(ctx, dispatch.CreateOfferParams{
+		OrderID:        order1ID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer order1: %v", err)
+	}
+	if rec := postAcceptOffer(env.router, riderTok, riderID, offer1.ID); rec.Code != http.StatusOK {
+		t.Fatalf("accept offer1 status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var aid1 string
+	if err := env.pool.QueryRow(ctx, `SELECT active_assignment_id FROM orders WHERE id = $1`, order1ID).Scan(&aid1); err != nil {
+		t.Fatalf("query active_assignment_id: %v", err)
+	}
+
+	// While order 1 is ACTIVE, capacity-1 rider cannot receive order 2.
+	order2ID := seedReadyOrderSQL(t, env, a, "rider-life-2")
+	if _, err := offerStore.CreateOffer(ctx, dispatch.CreateOfferParams{
+		OrderID:        order2ID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	}); err == nil {
+		t.Fatal("expected capacity-1 rider to be rejected for order2 while order1 is ACTIVE")
+	}
+
+	startID := streamTailID(t, env.redis)
+
+	// Uppercase UUIDs in rider JWT are normalized to lowercase in response.
+	upperRiderTok := issueTestToken(t, env.auth, strings.ToUpper(riderID), auth.RoleRider, strings.ToUpper(a.cityID))
+	puRec := postOrderStatus(env.router, upperRiderTok, order1ID, `{"status":"PICKED_UP","extra":"ignored"}`)
+	if puRec.Code != http.StatusOK {
+		t.Fatalf("PICKED_UP status = %d, want 200; body=%s", puRec.Code, puRec.Body.String())
+	}
+	puBody := decodeOrderBody(t, puRec)
+	if puBody["status"] != "PICKED_UP" || puBody["rider_id"] != riderID || puBody["picked_up_at"] == nil || puBody["delivered_at"] != nil {
+		t.Fatalf("unexpected PICKED_UP body: %#v", puBody)
+	}
+	if _, ok := puBody["fencing_token"]; ok {
+		t.Fatalf("internal fencing_token leaked: %#v", puBody)
+	}
+
+	// Duplicate PICKED_UP returns 409 ILLEGAL_TRANSITION.
+	dupPU := postOrderStatus(env.router, riderTok, order1ID, `{"status":"PICKED_UP"}`)
+	requireErrorEnvelope(t, dupPU, http.StatusConflict, CodeIllegalTransition)
+
+	// Rider can still read the order while PICKED_UP.
+	if rec := getOrderReq(env.router, riderTok, order1ID); rec.Code != http.StatusOK {
+		t.Fatalf("GET order while PICKED_UP status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// DELIVERED transitions order and completes assignment atomically.
+	delRec := postOrderStatus(env.router, riderTok, order1ID, `{"status":"DELIVERED"}`)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("DELIVERED status = %d, want 200; body=%s", delRec.Code, delRec.Body.String())
+	}
+	delBody := decodeOrderBody(t, delRec)
+	if delBody["status"] != "DELIVERED" || delBody["delivered_at"] == nil || delBody["picked_up_at"] == nil {
+		t.Fatalf("unexpected DELIVERED body: %#v", delBody)
+	}
+	if _, ok := delBody["rider_id"]; ok {
+		t.Fatalf("rider_id present on DELIVERED response: %#v", delBody)
+	}
+
+	// Duplicate DELIVERED returns 409.
+	dupDel := postOrderStatus(env.router, riderTok, order1ID, `{"status":"DELIVERED"}`)
+	requireErrorEnvelope(t, dupDel, http.StatusConflict, CodeIllegalTransition)
+
+	// Assignment row is COMPLETED with ended_at set, and active_assignment_id remains linked.
+	var assignStatus string
+	var endedAt *time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT status, ended_at FROM assignments WHERE id = $1`, aid1).Scan(&assignStatus, &endedAt); err != nil {
+		t.Fatalf("query assignment: %v", err)
+	}
+	if assignStatus != "COMPLETED" || endedAt == nil {
+		t.Fatalf("assignment = (%s, %v), want (COMPLETED, non-nil)", assignStatus, endedAt)
+	}
+	var linkedAID string
+	if err := env.pool.QueryRow(ctx, `SELECT active_assignment_id FROM orders WHERE id = $1`, order1ID).Scan(&linkedAID); err != nil {
+		t.Fatalf("query order active_assignment_id: %v", err)
+	}
+	if linkedAID != aid1 {
+		t.Fatalf("active_assignment_id = %s, want %s", linkedAID, aid1)
+	}
+
+	// Post-DELIVERED read policy (T14 explicit decision): rider gets 403, others get 200 without rider_id.
+	requireErrorEnvelope(t, getOrderReq(env.router, riderTok, order1ID), http.StatusForbidden, CodeForbidden)
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"customer", a.custToken},
+		{"restaurant", restTok},
+		{"admin", adminTok},
+	} {
+		rec := getOrderReq(env.router, tc.token, order1ID)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s GET delivered order status = %d, want 200; body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		body := decodeOrderBody(t, rec)
+		if body["status"] != "DELIVERED" {
+			t.Fatalf("%s GET delivered order status field = %v, want DELIVERED", tc.name, body["status"])
+		}
+		if _, ok := body["rider_id"]; ok {
+			t.Fatalf("%s GET delivered order leaked rider_id: %#v", tc.name, body)
+		}
+	}
+
+	// T14 must not enqueue dispatch jobs or write Redis tracking sets (T20).
+	if jobs := readJobsForOrder(t, env.redis, startID, order1ID); len(jobs) != 0 {
+		t.Fatalf("unexpected dispatch:ready jobs after rider transitions: %d", len(jobs))
+	}
+	if members, err := env.redis.SMembers(ctx, redis.OrdersOfRiderKey(riderID)).Result(); err != nil {
+		t.Fatalf("SMembers orders_of: %v", err)
+	} else if len(members) != 0 {
+		t.Fatalf("unexpected orders_of entries written in T14: %v", members)
+	}
+	if exists, err := env.redis.Exists(ctx, redis.OrderGeoKey(order1ID)).Result(); err != nil {
+		t.Fatalf("Exists ordergeo: %v", err)
+	} else if exists != 0 {
+		t.Fatalf("unexpected ordergeo key written in T14 for order %s", order1ID)
+	}
+
+	// Capacity-1 rider is now free to receive and accept order 2.
+	offer2, err := offerStore.CreateOffer(ctx, dispatch.CreateOfferParams{
+		OrderID:        order2ID,
+		ExpectedCityID: a.cityID,
+		RiderID:        riderID,
+		OfferTTL:       30 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("CreateOffer order2 after DELIVERED: %v", err)
+	}
+	if rec := postAcceptOffer(env.router, riderTok, riderID, offer2.ID); rec.Code != http.StatusOK {
+		t.Fatalf("accept offer2 after DELIVERED status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// R22: A rider sends DELIVERED while the order is READY -> 409; status unchanged.
+func TestDelivered_OnlyFromPickedUp(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R22City")
+	riderID, riderTok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	orderID := seedReadyOrderSQL(t, env, a, "r22-order")
+	aid := createOfferAndAccept(t, env, orderID, a.cityID, riderID, riderTok)
+
+	rec := postOrderStatus(env.router, riderTok, orderID, `{"status":"DELIVERED"}`)
+	requireErrorEnvelope(t, rec, http.StatusConflict, CodeIllegalTransition)
+
+	var (
+		status       string
+		deliveredAt  *time.Time
+		assignStatus string
+	)
+	ctx := context.Background()
+	if err := env.pool.QueryRow(ctx, `SELECT status, delivered_at FROM orders WHERE id = $1`, orderID).Scan(&status, &deliveredAt); err != nil {
+		t.Fatalf("query order: %v", err)
+	}
+	if status != "READY" || deliveredAt != nil {
+		t.Fatalf("order after R22 = (%s, %v), want (READY, nil)", status, deliveredAt)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT status FROM assignments WHERE id = $1`, aid).Scan(&assignStatus); err != nil {
+		t.Fatalf("query assignment: %v", err)
+	}
+	if assignStatus != "ACTIVE" {
+		t.Fatalf("assignment status = %s, want ACTIVE", assignStatus)
+	}
+}
+
+// R35: A rider who is not assigned sends PICKED_UP -> 409; then assigned rider sends PICKED_UP -> 200.
+func TestPickup_OnlyAssignedRider(t *testing.T) {
+	env := newOrderTestEnv(t)
+	a := env.seedCity(t, "R35City")
+	rider1ID, rider1Tok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	_, rider2Tok := seedRiderWithCapacity(t, env, a.cityID, 2)
+	orderID := seedReadyOrderSQL(t, env, a, "r35-order")
+	_ = createOfferAndAccept(t, env, orderID, a.cityID, rider1ID, rider1Tok)
+
+	// Unassigned rider gets 409 and order stays READY.
+	unassignedRec := postOrderStatus(env.router, rider2Tok, orderID, `{"status":"PICKED_UP"}`)
+	requireErrorEnvelope(t, unassignedRec, http.StatusConflict, CodeConflict)
+
+	var status string
+	var pickedUpAt *time.Time
+	ctx := context.Background()
+	if err := env.pool.QueryRow(ctx, `SELECT status, picked_up_at FROM orders WHERE id = $1`, orderID).Scan(&status, &pickedUpAt); err != nil {
+		t.Fatalf("query order: %v", err)
+	}
+	if status != "READY" || pickedUpAt != nil {
+		t.Fatalf("order after unassigned pickup = (%s, %v), want (READY, nil)", status, pickedUpAt)
+	}
+
+	// Assigned rider succeeds.
+	assignedRec := postOrderStatus(env.router, rider1Tok, orderID, `{"status":"PICKED_UP"}`)
+	if assignedRec.Code != http.StatusOK {
+		t.Fatalf("assigned rider PICKED_UP status = %d, want 200; body=%s", assignedRec.Code, assignedRec.Body.String())
+	}
+	body := decodeOrderBody(t, assignedRec)
+	if body["status"] != "PICKED_UP" || body["rider_id"] != rider1ID {
+		t.Fatalf("unexpected PICKED_UP body: %#v", body)
+	}
+}
+
+func TestUpdateOrderStatus_RiderAuthFenceAndRaces(t *testing.T) {
+	env := newOrderTestEnv(t)
+	cityA := env.seedCity(t, "RiderAuthCityA")
+	cityB := env.seedCity(t, "RiderAuthCityB")
+	rider1ID, rider1Tok := seedRiderWithCapacity(t, env, cityA.cityID, 2)
+	rider2ID, rider2Tok := seedRiderWithCapacity(t, env, cityA.cityID, 2)
+	orderID := seedReadyOrderSQL(t, env, cityA, "rider-auth-1")
+	aid1 := createOfferAndAccept(t, env, orderID, cityA.cityID, rider1ID, rider1Tok)
+	ctx := context.Background()
+
+	t.Run("missing token returns 401", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, "", orderID, `{"status":"PICKED_UP"}`), http.StatusUnauthorized, CodeUnauthorized)
+	})
+	t.Run("non-UUID city claim returns 401", func(t *testing.T) {
+		tok := issueTestToken(t, env.auth, rider1ID, auth.RoleRider, "not-a-city-uuid")
+		requireErrorEnvelope(t, postOrderStatus(env.router, tok, orderID, `{"status":"PICKED_UP"}`), http.StatusUnauthorized, CodeUnauthorized)
+	})
+	t.Run("unknown rider UUID returns 401", func(t *testing.T) {
+		tok := issueTestToken(t, env.auth, "88888888-8888-4888-8888-888888888888", auth.RoleRider, cityA.cityID)
+		requireErrorEnvelope(t, postOrderStatus(env.router, tok, orderID, `{"status":"PICKED_UP"}`), http.StatusUnauthorized, CodeUnauthorized)
+	})
+	t.Run("rider token with wrong city claim returns 401", func(t *testing.T) {
+		tok := issueTestToken(t, env.auth, rider1ID, auth.RoleRider, cityB.cityID)
+		requireErrorEnvelope(t, postOrderStatus(env.router, tok, orderID, `{"status":"PICKED_UP"}`), http.StatusUnauthorized, CodeUnauthorized)
+	})
+	t.Run("unknown order returns 404", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, rider1Tok, "99999999-9999-4999-8999-999999999999", `{"status":"PICKED_UP"}`), http.StatusNotFound, CodeNotFound)
+	})
+	t.Run("malformed order ID returns 400", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, rider1Tok, "bad-id", `{"status":"PICKED_UP"}`), http.StatusBadRequest, CodeValidationError)
+	})
+
+	// Simulate lease revocation of rider 1 and reassignment to rider 2.
+	if _, err := env.pool.Exec(ctx, `UPDATE assignments SET status = 'REVOKED', ended_at = now() WHERE id = $1`, aid1); err != nil {
+		t.Fatalf("revoke aid1: %v", err)
+	}
+	var aid2 string
+	if err := env.pool.QueryRow(ctx, `
+INSERT INTO assignments (order_id, rider_id, fencing_token, status, lease_expires_at)
+VALUES ($1, $2, 2, 'ACTIVE', now() + interval '5 minutes') RETURNING id`, orderID, rider2ID).Scan(&aid2); err != nil {
+		t.Fatalf("insert aid2: %v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `UPDATE orders SET active_assignment_id = $1, fencing_token = 2 WHERE id = $2`, aid2, orderID); err != nil {
+		t.Fatalf("swap active_assignment_id: %v", err)
+	}
+
+	t.Run("revoked rider1 cannot pick up or read order", func(t *testing.T) {
+		requireErrorEnvelope(t, postOrderStatus(env.router, rider1Tok, orderID, `{"status":"PICKED_UP"}`), http.StatusConflict, CodeConflict)
+		requireErrorEnvelope(t, getOrderReq(env.router, rider1Tok, orderID), http.StatusForbidden, CodeForbidden)
+	})
+
+	// Concurrent PICKED_UP requests from rider2: exactly one 200, rest 409.
+	t.Run("parallel HTTP PICKED_UP and DELIVERED races", func(t *testing.T) {
+		const n = 6
+		runRace := func(body string) (okCount, conflictCount int) {
+			start := make(chan struct{})
+			recs := make([]*httptest.ResponseRecorder, n)
+			var wg sync.WaitGroup
+			for i := 0; i < n; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					recs[idx] = postOrderStatus(env.router, rider2Tok, orderID, body)
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			for i, rec := range recs {
+				switch rec.Code {
+				case http.StatusOK:
+					okCount++
+				case http.StatusConflict:
+					requireErrorEnvelope(t, rec, http.StatusConflict, CodeIllegalTransition)
+					conflictCount++
+				default:
+					t.Fatalf("request %d (%s) status = %d, want 200 or 409; body=%s", i, body, rec.Code, rec.Body.String())
+				}
+			}
+			return okCount, conflictCount
+		}
+
+		if ok, conflict := runRace(`{"status":"PICKED_UP"}`); ok != 1 || conflict != n-1 {
+			t.Fatalf("PICKED_UP race: ok=%d conflict=%d, want 1 and %d", ok, conflict, n-1)
+		}
+		if ok, conflict := runRace(`{"status":"DELIVERED"}`); ok != 1 || conflict != n-1 {
+			t.Fatalf("DELIVERED race: ok=%d conflict=%d, want 1 and %d", ok, conflict, n-1)
+		}
+
+		var assignStatus string
+		if err := env.pool.QueryRow(ctx, `SELECT status FROM assignments WHERE id = $1`, aid2).Scan(&assignStatus); err != nil {
+			t.Fatalf("query aid2: %v", err)
+		}
+		if assignStatus != "COMPLETED" {
+			t.Fatalf("aid2 status = %s, want COMPLETED", assignStatus)
+		}
+	})
 }

@@ -262,8 +262,33 @@ func (h *ordersHandler) updateStatus(w http.ResponseWriter, r *http.Request) {
 			log.Printf("orders: enqueue dispatch ready for order %s: %v", order.ID, err)
 		}
 		writeJSON(w, http.StatusOK, toOrderResponse(order))
+	case types.StatusPickedUp, types.StatusDelivered:
+		if actor != orders.ActorRider {
+			writeError(w, http.StatusForbidden, CodeForbidden, "only the assigned rider can mark an order "+string(target))
+			return
+		}
+		if !isValidUUID(principal.CityID) {
+			writeError(w, http.StatusUnauthorized, CodeUnauthorized, "invalid bearer token claims")
+			return
+		}
+		riderID := strings.ToLower(principal.ID)
+		riderCityID := strings.ToLower(principal.CityID)
+		var (
+			order types.Order
+			err   error
+		)
+		if target == types.StatusPickedUp {
+			order, err = h.svc.MarkPickedUp(r.Context(), orderID, actor, riderID, riderCityID)
+		} else {
+			order, err = h.svc.MarkDelivered(r.Context(), orderID, actor, riderID, riderCityID)
+		}
+		if err != nil {
+			writeOrderError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, toOrderResponse(order))
 	default:
-		// T14 adds rider PICKED_UP/DELIVERED; T16 adds customer/admin CANCELLED.
+		// T16 adds customer/admin CANCELLED.
 		writeError(w, http.StatusConflict, CodeIllegalTransition, "transition to "+string(target)+" is not allowed")
 	}
 }
@@ -314,6 +339,10 @@ func writeOrderError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, CodeValidationError, err.Error())
 	case errors.Is(err, orders.ErrCustomerNotFound):
 		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "unknown customer")
+	case errors.Is(err, orders.ErrRiderNotFound):
+		writeError(w, http.StatusUnauthorized, CodeUnauthorized, "unknown rider")
+	case errors.Is(err, orders.ErrRiderNotAssigned):
+		writeError(w, http.StatusConflict, CodeConflict, "rider is not actively assigned to this order")
 	case errors.Is(err, orders.ErrCrossCityOrder):
 		writeError(w, http.StatusForbidden, CodeForbidden, "cannot place order for a restaurant in another city")
 	case errors.Is(err, orders.ErrForbidden):

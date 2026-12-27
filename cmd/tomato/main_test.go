@@ -146,7 +146,9 @@ func startTestServer(t *testing.T, stdout io.Writer) (baseURL string, stop func(
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, stdout)
+		// Use role=api so HTTP server tests never join the shared dispatch:ready
+		// consumer group "workers" and steal jobs from other test packages.
+		done <- serveWithOptions(ctx, stdout, serveOptions{role: roleAPI})
 	}()
 
 	var once sync.Once
@@ -199,6 +201,65 @@ func TestRun_UnknownFlagIsUsageError(t *testing.T) {
 	if code := run([]string{"--no-such-flag"}, &stdout, &stderr); code != 2 {
 		t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
 	}
+}
+
+func TestRun_RoleAndWorkersFlagValidation(t *testing.T) {
+	for _, args := range [][]string{
+		{"--role=bogus"},
+		{"--workers=-1"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Fatalf("run(%v) exit code = %d, want 2; stderr=%q", args, code, stderr.String())
+		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServe_WorkerRoleStartsWithoutHTTPListener(t *testing.T) {
+	testutil.Redis(t)
+	t.Setenv("DATABASE_URL", scopedTestDSN(t))
+	t.Setenv("JWT_SECRET", "test-secret")
+	t.Setenv("REDIS_ADDR", os.Getenv("TOMATO_TEST_REDIS_ADDR"))
+	t.Setenv("HTTP_ADDR", "invalid-addr:99999")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var stdout syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithOptions(ctx, &stdout, serveOptions{role: roleWorker, workers: 2})
+	}()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(stdout.String(), "role=worker, workers=2") {
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("worker serve returned error: %v", err)
+			}
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatalf("worker role did not report ready; stdout=%q", stdout.String())
 }
 
 // Two instances starting at the same moment against the same database both

@@ -6,6 +6,9 @@ package redis
 // DispatchReadyStream is the single global stream of READY-order dispatch jobs.
 const DispatchReadyStream = "dispatch:ready"
 
+// DispatchConsumerGroup is the consumer group shared by dispatch workers.
+const DispatchConsumerGroup = "workers"
+
 // GeoRidersKey is the GEO set of rider positions for a city.
 func GeoRidersKey(cityID string) string {
 	return "geo:riders:" + cityID

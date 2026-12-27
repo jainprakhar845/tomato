@@ -395,16 +395,19 @@ func TestRoundOrderItems_DoesNotMutateInput(t *testing.T) {
 }
 
 type stubOrderStore struct {
-	order            types.Order
-	getErr           error
-	transitionErr    error
-	markReadyErr     error
-	getCalls         int
-	transitionCalls  int
-	markReadyCalls   int
-	lastTransitionIn TransitionParams
-	lastMarkReadyID  string
-	lastMarkReadyRes string
+	order               types.Order
+	getErr              error
+	transitionErr       error
+	markReadyErr        error
+	riderTransitionErr  error
+	getCalls            int
+	transitionCalls     int
+	markReadyCalls      int
+	riderTransitionCall int
+	lastTransitionIn    TransitionParams
+	lastMarkReadyID     string
+	lastMarkReadyRes    string
+	lastRiderTransIn    RiderTransitionParams
 }
 
 func (s *stubOrderStore) CreateOrder(context.Context, CreateOrderParams) (types.Order, bool, error) {
@@ -445,6 +448,23 @@ func (s *stubOrderStore) MarkReady(_ context.Context, orderID, restaurantID stri
 	}
 	out := s.order
 	out.Status = types.StatusReady
+	return out, nil
+}
+
+func (s *stubOrderStore) RiderTransition(_ context.Context, params RiderTransitionParams) (types.Order, error) {
+	s.riderTransitionCall++
+	s.lastRiderTransIn = params
+	if s.riderTransitionErr != nil {
+		return types.Order{}, s.riderTransitionErr
+	}
+	out := s.order
+	out.Status = params.To
+	if params.To == types.StatusPickedUp {
+		riderID := params.RiderID
+		out.AssignedRiderID = &riderID
+	} else {
+		out.AssignedRiderID = nil
+	}
 	return out, nil
 }
 
@@ -809,6 +829,118 @@ func TestService_MarkReady(t *testing.T) {
 			}
 			if store.markReadyCalls != 0 {
 				t.Fatalf("store.MarkReady called %d times, want 0 (service must stop illegal transition)", store.markReadyCalls)
+			}
+		})
+	}
+}
+
+func TestService_RiderTransitions(t *testing.T) {
+	t.Run("MarkPickedUp forwards READY to PICKED_UP", func(t *testing.T) {
+		store := &stubOrderStore{order: types.Order{ID: "order-1", Status: types.StatusReady}}
+		svc := newServiceWithStore(store)
+
+		got, err := svc.MarkPickedUp(context.Background(), "order-1", ActorRider, "rider-1", "city-1")
+		if err != nil {
+			t.Fatalf("MarkPickedUp: %v", err)
+		}
+		if got.Status != types.StatusPickedUp {
+			t.Fatalf("status = %s, want PICKED_UP", got.Status)
+		}
+		if got.AssignedRiderID == nil || *got.AssignedRiderID != "rider-1" {
+			t.Fatalf("AssignedRiderID = %v, want rider-1", got.AssignedRiderID)
+		}
+		want := RiderTransitionParams{
+			OrderID:     "order-1",
+			From:        types.StatusReady,
+			To:          types.StatusPickedUp,
+			RiderID:     "rider-1",
+			RiderCityID: "city-1",
+		}
+		if store.riderTransitionCall != 1 || store.lastRiderTransIn != want {
+			t.Fatalf("calls=%d params=%#v, want 1 and %#v", store.riderTransitionCall, store.lastRiderTransIn, want)
+		}
+		if store.getCalls != 0 {
+			t.Fatalf("getCalls = %d, want 0 (fence runs inside transaction)", store.getCalls)
+		}
+	})
+
+	t.Run("MarkDelivered forwards PICKED_UP to DELIVERED", func(t *testing.T) {
+		store := &stubOrderStore{order: types.Order{ID: "order-1", Status: types.StatusPickedUp}}
+		svc := newServiceWithStore(store)
+
+		got, err := svc.MarkDelivered(context.Background(), "order-1", ActorRider, "rider-1", "city-1")
+		if err != nil {
+			t.Fatalf("MarkDelivered: %v", err)
+		}
+		if got.Status != types.StatusDelivered {
+			t.Fatalf("status = %s, want DELIVERED", got.Status)
+		}
+		if got.AssignedRiderID != nil {
+			t.Fatalf("AssignedRiderID = %v, want nil on DELIVERED", got.AssignedRiderID)
+		}
+		want := RiderTransitionParams{
+			OrderID:     "order-1",
+			From:        types.StatusPickedUp,
+			To:          types.StatusDelivered,
+			RiderID:     "rider-1",
+			RiderCityID: "city-1",
+		}
+		if store.riderTransitionCall != 1 || store.lastRiderTransIn != want {
+			t.Fatalf("calls=%d params=%#v, want 1 and %#v", store.riderTransitionCall, store.lastRiderTransIn, want)
+		}
+		if store.getCalls != 0 {
+			t.Fatalf("getCalls = %d, want 0 (fence runs inside transaction)", store.getCalls)
+		}
+	})
+
+	for _, actor := range []ActorKind{ActorCustomer, ActorRestaurant, ActorAdmin, ActorSystem, ActorKind("unknown")} {
+		t.Run("MarkPickedUp rejects non-rider before store/"+string(actor), func(t *testing.T) {
+			store := &stubOrderStore{}
+			svc := newServiceWithStore(store)
+			_, err := svc.MarkPickedUp(context.Background(), "order-1", actor, "rider-1", "city-1")
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("err = %v, want ErrForbidden", err)
+			}
+			if store.riderTransitionCall != 0 || store.getCalls != 0 {
+				t.Fatalf("store called unexpectedly: rider=%d get=%d", store.riderTransitionCall, store.getCalls)
+			}
+		})
+		t.Run("MarkDelivered rejects non-rider before store/"+string(actor), func(t *testing.T) {
+			store := &stubOrderStore{}
+			svc := newServiceWithStore(store)
+			_, err := svc.MarkDelivered(context.Background(), "order-1", actor, "rider-1", "city-1")
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("err = %v, want ErrForbidden", err)
+			}
+			if store.riderTransitionCall != 0 || store.getCalls != 0 {
+				t.Fatalf("store called unexpectedly: rider=%d get=%d", store.riderTransitionCall, store.getCalls)
+			}
+		})
+	}
+
+	t.Run("transitionByRider rejects invalid table tuple before store", func(t *testing.T) {
+		store := &stubOrderStore{}
+		svc := newServiceWithStore(store)
+		_, err := svc.transitionByRider(context.Background(), "order-1", types.StatusReady, types.StatusDelivered, TriggerRiderDeliver, ActorRider, "rider-1", "city-1")
+		if !errors.Is(err, ErrIllegalTransition) {
+			t.Fatalf("err = %v, want ErrIllegalTransition", err)
+		}
+		if store.riderTransitionCall != 0 {
+			t.Fatalf("riderTransitionCall = %d, want 0", store.riderTransitionCall)
+		}
+	})
+
+	for _, sentinel := range []error{ErrRiderNotFound, ErrOrderNotFound, ErrRiderNotAssigned, ErrIllegalTransition} {
+		t.Run("propagates store error/"+sentinel.Error(), func(t *testing.T) {
+			store := &stubOrderStore{riderTransitionErr: sentinel}
+			svc := newServiceWithStore(store)
+			_, err := svc.MarkPickedUp(context.Background(), "order-1", ActorRider, "rider-1", "city-1")
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("MarkPickedUp err = %v, want %v", err, sentinel)
+			}
+			_, err = svc.MarkDelivered(context.Background(), "order-1", ActorRider, "rider-1", "city-1")
+			if !errors.Is(err, sentinel) {
+				t.Fatalf("MarkDelivered err = %v, want %v", err, sentinel)
 			}
 		})
 	}

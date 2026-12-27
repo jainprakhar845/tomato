@@ -23,6 +23,12 @@ var ErrIllegalTransition = errors.New("illegal order status transition")
 // ErrForbidden is returned when a caller is not authorized to access an order.
 var ErrForbidden = errors.New("forbidden order access")
 
+// Rider transition errors.
+var (
+	ErrRiderNotFound    = errors.New("rider not found in city")
+	ErrRiderNotAssigned = errors.New("rider is not actively assigned to this order")
+)
+
 // Order creation errors.
 var (
 	ErrRestaurantNotFound   = errors.New("restaurant not found")
@@ -186,6 +192,7 @@ type orderStore interface {
 	GetByID(ctx context.Context, id string) (types.Order, error)
 	TransitionStatus(ctx context.Context, params TransitionParams) (types.Order, error)
 	MarkReady(ctx context.Context, orderID, restaurantID string) (types.Order, error)
+	RiderTransition(ctx context.Context, params RiderTransitionParams) (types.Order, error)
 }
 
 // Service owns the order state machine and order workflows. T05 defines the
@@ -264,9 +271,50 @@ func (s *Service) MarkReady(ctx context.Context, orderID string, actor ActorKind
 	return s.store.MarkReady(ctx, orderID, actorID)
 }
 
+// MarkPickedUp lets the actively assigned rider transition a READY order to
+// PICKED_UP through the transactional ownership fence (docs/PLAN.md §4.4).
+func (s *Service) MarkPickedUp(ctx context.Context, orderID string, actor ActorKind, riderID, riderCityID string) (types.Order, error) {
+	return s.transitionByRider(ctx, orderID, types.StatusReady, types.StatusPickedUp, TriggerRiderPickup, actor, riderID, riderCityID)
+}
+
+// MarkDelivered lets the actively assigned rider transition a PICKED_UP order
+// to DELIVERED through the transactional ownership fence, completing the
+// active assignment in the same transaction (docs/PLAN.md §4.3, §4.4).
+func (s *Service) MarkDelivered(ctx context.Context, orderID string, actor ActorKind, riderID, riderCityID string) (types.Order, error) {
+	return s.transitionByRider(ctx, orderID, types.StatusPickedUp, types.StatusDelivered, TriggerRiderDeliver, actor, riderID, riderCityID)
+}
+
+func (s *Service) transitionByRider(
+	ctx context.Context,
+	orderID string,
+	from, to types.OrderStatus,
+	trigger Trigger,
+	actor ActorKind,
+	riderID, riderCityID string,
+) (types.Order, error) {
+	if actor != ActorRider {
+		return types.Order{}, ErrForbidden
+	}
+	tr, ok := FindTransition(from, to, actor, trigger)
+	if !ok {
+		return types.Order{}, fmt.Errorf("%w: %s -> %s by %s (%s)", ErrIllegalTransition, from, to, actor, trigger)
+	}
+	return s.store.RiderTransition(ctx, RiderTransitionParams{
+		OrderID:     orderID,
+		From:        tr.From,
+		To:          tr.To,
+		RiderID:     riderID,
+		RiderCityID: riderCityID,
+	})
+}
+
 // GetOrder loads an order by id and enforces the read authorization matrix
 // (docs/PLAN.md §7 #6): owner customer, the order's restaurant, the actively
 // assigned rider, or admin. Any other caller receives ErrForbidden.
+//
+// T14 decision: post-DELIVERED orders keep active-only assignment read access,
+// so a rider whose assignment is COMPLETED receives ErrForbidden and cannot
+// continue reading customer delivery details.
 func (s *Service) GetOrder(ctx context.Context, orderID string, actor ActorKind, actorID string) (types.Order, error) {
 	order, err := s.store.GetByID(ctx, orderID)
 	if err != nil {

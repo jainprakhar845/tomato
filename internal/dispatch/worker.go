@@ -1,0 +1,433 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	platformredis "github.com/jainprakhar845/tomato/internal/platform/redis"
+	"github.com/jainprakhar845/tomato/internal/types"
+)
+
+const (
+	// DefaultWorkerCount is the default number of concurrent dispatch consumers
+	// (PLAN §14).
+	DefaultWorkerCount = 4
+	// DefaultDispatchRadiusKm is the initial candidate search radius (PLAN §14).
+	DefaultDispatchRadiusKm = 5.0
+	// DefaultDispatchRadiusMaxKm is the maximum candidate search radius (PLAN §14).
+	DefaultDispatchRadiusMaxKm = 10.0
+	// DefaultReadBlock bounds how long XREADGROUP blocks waiting for messages so
+	// shutdown stays responsive.
+	DefaultReadBlock = 1 * time.Second
+	// DefaultErrorBackoff prevents hot spinning when Redis or Postgres fails.
+	DefaultErrorBackoff = 200 * time.Millisecond
+)
+
+// OrderDispatchSnapshot holds the unlocked Postgres read used to validate a
+// dispatch job before searching Redis GEO.
+type OrderDispatchSnapshot struct {
+	OrderID            string
+	CityID             string
+	Status             string
+	ActiveAssignmentID *string
+	RestaurantLat      float64
+	RestaurantLng      float64
+	HasActiveOffer     bool
+}
+
+// WorkerStore owns the SQL queries used by the dispatch worker outside of
+// OfferStore.CreateOffer.
+type WorkerStore struct {
+	pool *pgxpool.Pool
+}
+
+// NewWorkerStore returns a WorkerStore backed by pool.
+func NewWorkerStore(pool *pgxpool.Pool) *WorkerStore {
+	return &WorkerStore{pool: pool}
+}
+
+// LoadDispatchSnapshot reads the order's dispatch eligibility and restaurant
+// coordinates without holding row locks across Redis calls (PLAN §8.3 step 2).
+func (s *WorkerStore) LoadDispatchSnapshot(ctx context.Context, orderID string) (OrderDispatchSnapshot, error) {
+	if s == nil || s.pool == nil {
+		return OrderDispatchSnapshot{}, errors.New("dispatch: worker store pool is nil")
+	}
+	var snap OrderDispatchSnapshot
+	if err := s.pool.QueryRow(ctx, `
+SELECT
+  o.id,
+  o.city_id,
+  o.status,
+  o.active_assignment_id,
+  r.lat,
+  r.lng,
+  EXISTS (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'OFFERED')
+FROM orders o
+JOIN restaurants r ON r.id = o.restaurant_id
+WHERE o.id = $1`, orderID).Scan(
+		&snap.OrderID,
+		&snap.CityID,
+		&snap.Status,
+		&snap.ActiveAssignmentID,
+		&snap.RestaurantLat,
+		&snap.RestaurantLng,
+		&snap.HasActiveOffer,
+	); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return OrderDispatchSnapshot{}, fmt.Errorf("%w: %s", ErrOrderNotFound, orderID)
+		}
+		return OrderDispatchSnapshot{}, fmt.Errorf("dispatch: load snapshot for order %s: %w", orderID, err)
+	}
+	return snap, nil
+}
+
+// DeferOrder records exponential backoff in dispatch_state (5s, 10s, 20s, 30s
+// cap) and increments attempt (PLAN §8.3 step 5). Upsert ensures direct-SQL
+// orders without a pre-existing dispatch_state row still progress cleanly.
+//
+// Note: automated re-enqueue when next_attempt_at passes is added by the
+// reconciler in T26.
+func (s *WorkerStore) DeferOrder(ctx context.Context, orderID string) error {
+	if s == nil || s.pool == nil {
+		return errors.New("dispatch: worker store pool is nil")
+	}
+	if _, err := s.pool.Exec(ctx, `
+INSERT INTO dispatch_state (order_id, attempt, next_attempt_at)
+VALUES ($1, 1, now() + make_interval(secs => 5))
+ON CONFLICT (order_id) DO UPDATE
+SET attempt = dispatch_state.attempt + 1,
+    next_attempt_at = now() + (LEAST(30, 5 * POWER(2, LEAST(dispatch_state.attempt, 10)))::double precision * interval '1 second')`,
+		orderID); err != nil {
+		return fmt.Errorf("dispatch: defer order %s: %w", orderID, err)
+	}
+	return nil
+}
+
+type dispatchQueue interface {
+	EnsureGroup(ctx context.Context, stream, group string) error
+	ReadJobs(ctx context.Context, stream, group, consumer string, count int64, block time.Duration) ([]platformredis.DispatchJob, error)
+	Ack(ctx context.Context, stream, group, msgID string) error
+	SearchNearbyRiders(ctx context.Context, cityID string, lat, lng, radiusKm float64) ([]string, error)
+	FilterFreshRiders(ctx context.Context, riderIDs []string) ([]string, error)
+}
+
+type dispatchSnapshotStore interface {
+	LoadDispatchSnapshot(ctx context.Context, orderID string) (OrderDispatchSnapshot, error)
+	DeferOrder(ctx context.Context, orderID string) error
+}
+
+type offerCreator interface {
+	CreateOffer(ctx context.Context, orderID, expectedCityID, riderID string) (types.Offer, error)
+}
+
+// Worker consumes dispatch jobs from Redis, validates orders in Postgres,
+// searches nearby fresh riders (5 km then 10 km), and attempts one small
+// CreateOffer transaction per candidate (PLAN §8.3, T13).
+//
+// Cooldown filtering and the offer-expiry sweep arrive in T18. The reconciler
+// (scanning dispatch_state.next_attempt_at) and XAUTOCLAIM arrive in T26.
+type Worker struct {
+	queue          dispatchQueue
+	store          dispatchSnapshotStore
+	offers         offerCreator
+	stream         string
+	group          string
+	consumerPrefix string
+	workerCount    int
+	radiusKm       float64
+	maxRadiusKm    float64
+	readBlock      time.Duration
+	errorBackoff   time.Duration
+}
+
+// NewWorker returns a Worker configured with default stream, group, radii, and
+// concurrency from PLAN §14.
+func NewWorker(queue dispatchQueue, store dispatchSnapshotStore, offers offerCreator) *Worker {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "tomato"
+	}
+	return &Worker{
+		queue:          queue,
+		store:          store,
+		offers:         offers,
+		stream:         platformredis.DispatchReadyStream,
+		group:          platformredis.DispatchConsumerGroup,
+		consumerPrefix: fmt.Sprintf("%s-%d", host, os.Getpid()),
+		workerCount:    DefaultWorkerCount,
+		radiusKm:       DefaultDispatchRadiusKm,
+		maxRadiusKm:    DefaultDispatchRadiusMaxKm,
+		readBlock:      DefaultReadBlock,
+		errorBackoff:   DefaultErrorBackoff,
+	}
+}
+
+// WithStream overrides the dispatch stream name (used by isolated tests).
+func (w *Worker) WithStream(stream string) *Worker {
+	if strings.TrimSpace(stream) != "" {
+		w.stream = stream
+	}
+	return w
+}
+
+// WithGroup overrides the consumer group name (used by isolated tests).
+func (w *Worker) WithGroup(group string) *Worker {
+	if strings.TrimSpace(group) != "" {
+		w.group = group
+	}
+	return w
+}
+
+// WithConsumerPrefix sets the prefix used to derive unique consumer names for
+// each worker goroutine (<prefix>-<i>).
+func (w *Worker) WithConsumerPrefix(prefix string) *Worker {
+	if strings.TrimSpace(prefix) != "" {
+		w.consumerPrefix = prefix
+	}
+	return w
+}
+
+// WithWorkerCount sets concurrent consumer goroutines. Non-positive values are
+// ignored.
+func (w *Worker) WithWorkerCount(n int) *Worker {
+	if n > 0 {
+		w.workerCount = n
+	}
+	return w
+}
+
+// WithRadii configures the first and maximum search radii in kilometres.
+func (w *Worker) WithRadii(radiusKm, maxRadiusKm float64) *Worker {
+	if radiusKm > 0 && maxRadiusKm >= radiusKm {
+		w.radiusKm = radiusKm
+		w.maxRadiusKm = maxRadiusKm
+	}
+	return w
+}
+
+// WithReadBlock configures the XREADGROUP block timeout. Non-positive values
+// are ignored.
+func (w *Worker) WithReadBlock(d time.Duration) *Worker {
+	if d > 0 {
+		w.readBlock = d
+	}
+	return w
+}
+
+// WithErrorBackoff configures the pause after transient read errors.
+// Non-positive values are ignored.
+func (w *Worker) WithErrorBackoff(d time.Duration) *Worker {
+	if d > 0 {
+		w.errorBackoff = d
+	}
+	return w
+}
+
+// EnsureGroup ensures the consumer group exists on the configured stream.
+func (w *Worker) EnsureGroup(ctx context.Context) error {
+	if w == nil || w.queue == nil {
+		return errors.New("dispatch: worker queue is nil")
+	}
+	return w.queue.EnsureGroup(ctx, w.stream, w.group)
+}
+
+// Run starts workerCount consumer goroutines with distinct consumer names and
+// blocks until ctx is cancelled and all consumers exit.
+func (w *Worker) Run(ctx context.Context) {
+	if w == nil || w.queue == nil || w.store == nil || w.offers == nil {
+		log.Printf("dispatch: worker dependencies are not configured")
+		return
+	}
+	count := w.workerCount
+	if count <= 0 {
+		count = DefaultWorkerCount
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		consumer := fmt.Sprintf("%s-%d", w.consumerPrefix, i)
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			w.runConsumer(ctx, name)
+		}(consumer)
+	}
+	wg.Wait()
+}
+
+func (w *Worker) runConsumer(ctx context.Context, consumer string) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		jobs, err := w.queue.ReadJobs(ctx, w.stream, w.group, consumer, 1, w.readBlock)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, platformredis.ErrNoGroup) {
+				log.Printf("dispatch: consumer %s lost group %s/%s, recreating: %v", consumer, w.stream, w.group, err)
+				if ensureErr := w.queue.EnsureGroup(ctx, w.stream, w.group); ensureErr != nil && ctx.Err() == nil {
+					log.Printf("dispatch: consumer %s recreate group %s/%s: %v", consumer, w.stream, w.group, ensureErr)
+					sleepWithContext(ctx, w.errorBackoff)
+				}
+				continue
+			}
+			log.Printf("dispatch: consumer %s read %s/%s: %v", consumer, w.stream, w.group, err)
+			sleepWithContext(ctx, w.errorBackoff)
+			continue
+		}
+		for _, job := range jobs {
+			if err := w.ProcessJob(ctx, job); err != nil && ctx.Err() == nil {
+				log.Printf("dispatch: consumer %s job %s (order %s) left pending: %v", consumer, job.MessageID, job.OrderID, err)
+				sleepWithContext(ctx, w.errorBackoff)
+			}
+		}
+	}
+}
+
+// ProcessJob handles one stream message. It XACKs only once the job is
+// resolved (poison, stale/duplicate, offer created, or deferred with backoff).
+// Transient Redis or Postgres errors return non-nil without XACK so the
+// message stays pending for T26 XAUTOCLAIM.
+func (w *Worker) ProcessJob(ctx context.Context, job platformredis.DispatchJob) error {
+	if w == nil || w.queue == nil || w.store == nil || w.offers == nil {
+		return errors.New("dispatch: worker dependencies are not configured")
+	}
+
+	// Validate UUID syntax before touching Postgres so historical or malformed
+	// stream entries never trigger SQLSTATE 22P02 and sit forever in the PEL.
+	orderID, err := normalizeUUID(job.OrderID, "order_id")
+	if err != nil {
+		log.Printf("dispatch: acking poison job %s: %v", job.MessageID, err)
+		return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+	}
+	jobCityID, err := normalizeUUID(job.CityID, "city_id")
+	if err != nil {
+		log.Printf("dispatch: acking poison job %s: %v", job.MessageID, err)
+		return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+	}
+
+	snap, err := w.store.LoadDispatchSnapshot(ctx, orderID)
+	if err != nil {
+		if errors.Is(err, ErrOrderNotFound) {
+			return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+		}
+		return err
+	}
+	snapCityID := strings.ToLower(strings.TrimSpace(snap.CityID))
+	if snapCityID != jobCityID ||
+		snap.Status != string(types.StatusReady) ||
+		snap.ActiveAssignmentID != nil ||
+		snap.HasActiveOffer {
+		return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+	}
+
+	// Try the initial radius first using the Postgres-verified city_id.
+	tried := make(map[string]struct{})
+	done, err := w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.radiusKm, tried)
+	if err != nil {
+		return err
+	}
+	if done {
+		return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+	}
+
+	// AMBIGUITY: PLAN §3 requires searching within 10 km when no online,
+	// under-capacity rider exists within 5 km, whereas §8.3 step 3 only refers
+	// to an empty filtered candidate list. Fall through to maxRadiusKm while
+	// skipping candidates already attempted in the inner radius (A15).
+	if w.maxRadiusKm > w.radiusKm {
+		done, err = w.tryRadius(ctx, orderID, snapCityID, snap.RestaurantLat, snap.RestaurantLng, w.maxRadiusKm, tried)
+		if err != nil {
+			return err
+		}
+		if done {
+			return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+		}
+	}
+
+	// No available candidate within maxRadiusKm: record backoff and ACK.
+	// T26's reconciler will re-enqueue once next_attempt_at passes.
+	if err := w.store.DeferOrder(ctx, orderID); err != nil {
+		return err
+	}
+	return w.queue.Ack(ctx, w.stream, w.group, job.MessageID)
+}
+
+// tryRadius searches one radius, keeps fresh candidates (cooldown arrives in
+// T18), and tries CreateOffer per candidate in nearest-first order. It returns
+// done=true when the job is resolved (offer created or job-stop error).
+func (w *Worker) tryRadius(ctx context.Context, orderID, cityID string, lat, lng, radiusKm float64, tried map[string]struct{}) (done bool, err error) {
+	candidates, err := w.queue.SearchNearbyRiders(ctx, cityID, lat, lng, radiusKm)
+	if err != nil {
+		return false, err
+	}
+	untried := make([]string, 0, len(candidates))
+	for _, rawID := range candidates {
+		id := strings.ToLower(strings.TrimSpace(rawID))
+		if id == "" {
+			continue
+		}
+		if _, seen := tried[id]; seen {
+			continue
+		}
+		untried = append(untried, id)
+	}
+	if len(untried) == 0 {
+		return false, nil
+	}
+
+	fresh, err := w.queue.FilterFreshRiders(ctx, untried)
+	if err != nil {
+		return false, err
+	}
+	for _, riderID := range fresh {
+		tried[riderID] = struct{}{}
+		_, err := w.offers.CreateOffer(ctx, orderID, cityID, riderID)
+		if err == nil {
+			return true, nil
+		}
+		switch {
+		case isJobStopError(err):
+			return true, nil
+		case isCandidateSkipError(err):
+			continue
+		default:
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func isJobStopError(err error) bool {
+	return errors.Is(err, ErrOrderNotFound) ||
+		errors.Is(err, ErrCityMismatch) ||
+		errors.Is(err, ErrOrderNotDispatchable) ||
+		errors.Is(err, ErrOrderHasActiveOffer)
+}
+
+func isCandidateSkipError(err error) bool {
+	return errors.Is(err, ErrRiderAtCapacity) ||
+		errors.Is(err, ErrRiderUnavailable)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}

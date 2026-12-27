@@ -14,6 +14,9 @@ const (
 	CodeNotFound             = "NOT_FOUND"
 	CodeConflict             = "CONFLICT"
 	CodeIllegalTransition    = "ILLEGAL_TRANSITION"
+	CodeOfferExpired         = "OFFER_EXPIRED"
+	CodeOfferRevoked         = "OFFER_REVOKED"
+	CodeCapacityExceeded     = "CAPACITY_EXCEEDED"
 	CodeIdempotencyKeyReused = "IDEMPOTENCY_KEY_REUSED"
 )
 

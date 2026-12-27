@@ -300,12 +300,160 @@ ON CONFLICT (order_id) DO UPDATE
 	return updated, nil
 }
 
+// RiderTransitionParams holds validated arguments for Store.RiderTransition.
+type RiderTransitionParams struct {
+	OrderID     string
+	From        types.OrderStatus
+	To          types.OrderStatus
+	RiderID     string
+	RiderCityID string
+}
+
+// RiderTransition applies a rider status change (READY -> PICKED_UP or
+// PICKED_UP -> DELIVERED) in one transaction following the §4.4 ownership
+// fence and global lock order (order -> assignment; docs/PLAN.md §8.1).
+//
+// Caller identity (rider id in city) is checked first, matching T09 and T12.
+// The assignment fence is checked before the source status so an unassigned
+// rider gets ErrRiderNotAssigned (409) without learning the order's status.
+// On DELIVERED, the active assignment becomes COMPLETED in the same
+// transaction, keeping orders.active_assignment_id pointing at it.
+func (s *Store) RiderTransition(ctx context.Context, params RiderTransitionParams) (types.Order, error) {
+	validPair := (params.From == types.StatusReady && params.To == types.StatusPickedUp) ||
+		(params.From == types.StatusPickedUp && params.To == types.StatusDelivered)
+	if !validPair {
+		return types.Order{}, fmt.Errorf("%w: unsupported rider transition %s -> %s", ErrIllegalTransition, params.From, params.To)
+	}
+
+	var updated types.Order
+	err := postgres.RunInTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var callerExists bool
+		if err := tx.QueryRow(ctx, `
+SELECT EXISTS (SELECT 1 FROM riders WHERE id = $1 AND city_id = $2)`,
+			params.RiderID, params.RiderCityID).Scan(&callerExists); err != nil {
+			return fmt.Errorf("orders: verify rider %s in city %s: %w", params.RiderID, params.RiderCityID, err)
+		}
+		if !callerExists {
+			return fmt.Errorf("%w: rider %s in city %s", ErrRiderNotFound, params.RiderID, params.RiderCityID)
+		}
+
+		// 1. Lock the order row first (global lock order: order -> offer -> rider -> assignment).
+		var (
+			orderCityID        string
+			currentStatus      string
+			activeAssignmentID *string
+		)
+		if err := tx.QueryRow(ctx, `
+SELECT city_id, status, active_assignment_id
+FROM orders
+WHERE id = $1
+FOR UPDATE`, params.OrderID).Scan(&orderCityID, &currentStatus, &activeAssignmentID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: %s", ErrOrderNotFound, params.OrderID)
+			}
+			return fmt.Errorf("orders: lock order %s: %w", params.OrderID, err)
+		}
+		if orderCityID != params.RiderCityID {
+			return fmt.Errorf("%w: rider %s is not in order %s city", ErrRiderNotAssigned, params.RiderID, params.OrderID)
+		}
+
+		// 2. Lock and read the assignment named by orders.active_assignment_id.
+		if activeAssignmentID == nil {
+			return fmt.Errorf("%w: order %s has no active assignment", ErrRiderNotAssigned, params.OrderID)
+		}
+		var (
+			assignOrderID string
+			assignRiderID string
+			assignStatus  string
+		)
+		if err := tx.QueryRow(ctx, `
+SELECT order_id, rider_id, status
+FROM assignments
+WHERE id = $1
+FOR UPDATE`, *activeAssignmentID).Scan(&assignOrderID, &assignRiderID, &assignStatus); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: order %s assignment %s not found", ErrRiderNotAssigned, params.OrderID, *activeAssignmentID)
+			}
+			return fmt.Errorf("orders: lock assignment %s for order %s: %w", *activeAssignmentID, params.OrderID, err)
+		}
+
+		// 3. Require matching order, matching rider, ACTIVE assignment, and expected source status.
+		// If this exact rider already completed this DELIVERED order, report
+		// ErrIllegalTransition rather than ErrRiderNotAssigned so duplicate
+		// DELIVERED retries match duplicate PICKED_UP retries.
+		if assignOrderID == params.OrderID &&
+			assignRiderID == params.RiderID &&
+			assignStatus == string(types.AssignmentCompleted) &&
+			currentStatus == string(types.StatusDelivered) {
+			return fmt.Errorf("%w: cannot transition order %s from %s to %s", ErrIllegalTransition, params.OrderID, currentStatus, params.To)
+		}
+		if assignOrderID != params.OrderID || assignRiderID != params.RiderID || assignStatus != string(types.AssignmentActive) {
+			return fmt.Errorf("%w: rider %s is not actively assigned to order %s", ErrRiderNotAssigned, params.RiderID, params.OrderID)
+		}
+		if currentStatus != string(params.From) {
+			return fmt.Errorf("%w: cannot transition order %s from %s to %s", ErrIllegalTransition, params.OrderID, currentStatus, params.To)
+		}
+
+		// 4. Conditional order update fenced by id, source status, and active_assignment_id.
+		var updateQuery string
+		switch params.To {
+		case types.StatusPickedUp:
+			updateQuery = `UPDATE orders
+SET status = $1, picked_up_at = now(), updated_at = now()
+WHERE id = $2 AND status = $3 AND active_assignment_id = $4
+RETURNING ` + orderColumns
+		case types.StatusDelivered:
+			updateQuery = `UPDATE orders
+SET status = $1, delivered_at = now(), updated_at = now()
+WHERE id = $2 AND status = $3 AND active_assignment_id = $4
+RETURNING ` + orderColumns
+		}
+
+		order, err := scanOrder(tx.QueryRow(ctx, updateQuery,
+			string(params.To),
+			params.OrderID,
+			string(params.From),
+			*activeAssignmentID,
+		))
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: order %s transition %s -> %s failed fence", ErrIllegalTransition, params.OrderID, params.From, params.To)
+			}
+			return fmt.Errorf("orders: rider transition order %s (%s -> %s): %w", params.OrderID, params.From, params.To, err)
+		}
+
+		if params.To == types.StatusDelivered {
+			tag, err := tx.Exec(ctx, `
+UPDATE assignments
+SET status = 'COMPLETED', ended_at = now()
+WHERE id = $1 AND order_id = $2 AND rider_id = $3 AND status = 'ACTIVE'`,
+				*activeAssignmentID, params.OrderID, params.RiderID)
+			if err != nil {
+				return fmt.Errorf("orders: complete assignment %s for order %s: %w", *activeAssignmentID, params.OrderID, err)
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("%w: assignment %s could not be completed", ErrRiderNotAssigned, *activeAssignmentID)
+			}
+		} else {
+			riderID := params.RiderID
+			order.AssignedRiderID = &riderID
+		}
+
+		updated = order
+		return nil
+	})
+	if err != nil {
+		return types.Order{}, err
+	}
+	return updated, nil
+}
+
 // GetByID loads one order by id along with its actively assigned rider id (if
 // any). It returns ErrOrderNotFound when no row exists.
 //
 // Only ACTIVE assignments populate AssignedRiderID; REVOKED and COMPLETED
-// assignments leave it nil. Post-DELIVERED rider read access is tracked in T14
-// (docs/PLAN.md §13).
+// assignments leave it nil. T14 explicitly keeps this ACTIVE-only join so a
+// rider loses read access (403) once an order is DELIVERED.
 func (s *Store) GetByID(ctx context.Context, id string) (types.Order, error) {
 	const query = `SELECT
 		o.id, o.city_id, o.restaurant_id, o.customer_id, o.idempotency_key,

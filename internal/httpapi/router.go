@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/jainprakhar845/tomato/internal/auth"
+	"github.com/jainprakhar845/tomato/internal/dispatch"
 	"github.com/jainprakhar845/tomato/internal/eval"
 	"github.com/jainprakhar845/tomato/internal/orders"
 	"github.com/jainprakhar845/tomato/internal/payments"
@@ -75,6 +76,14 @@ func (r *Router) RegisterOrders(svc *orders.Service, enqueuer DispatchEnqueuer) 
 func (r *Router) RegisterRiders(svc *riders.Service) {
 	h := &ridersHandler{svc: svc}
 	r.HandleRole(http.MethodPost, "/api/riders/{id}/location", http.HandlerFunc(h.updateLocation), auth.RoleRider)
+}
+
+// RegisterOffers mounts the rider offer listing and accept routes handled by
+// svc (PLAN §7 #4, #5).
+func (r *Router) RegisterOffers(svc *dispatch.OfferService) {
+	h := &offersHandler{svc: svc}
+	r.HandleRole(http.MethodGet, "/api/riders/{id}/offers", http.HandlerFunc(h.listOffers), auth.RoleRider)
+	r.HandleRole(http.MethodPost, "/api/riders/{id}/offers/{offerId}/accept", http.HandlerFunc(h.acceptOffer), auth.RoleRider)
 }
 
 // RegisterEval mounts the eval test hooks. Callers MUST invoke this only when
