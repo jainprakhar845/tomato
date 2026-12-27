@@ -8,6 +8,18 @@ Single-deployable Go backend for order management, asynchronous rider dispatch, 
 
 ---
 
+## Documentation
+
+- [ARCHITECTURE.md](./ARCHITECTURE.md) — as-built architecture, Mermaid diagrams, Postgres/Redis data model, state machines, concurrency locks, and worker loops.
+- [TRADE_OFFS.md](./TRADE_OFFS.md) — design trade-offs, accepted limits/risks, and when to revisit/scaling path.
+- [docs/BRIEF.md](./docs/BRIEF.md) — original requirements.
+- [docs/PLAN.md](./docs/PLAN.md) — design and task plan.
+- [docs/design-change.md](./docs/design-change.md) — post-implementation defect fixes.
+- [docs/ambiguous-not-focused.md](./docs/ambiguous-not-focused.md) — out-of-brief and deprioritized decisions (`A1`–`A15`).
+- [docs/openapi.json](./docs/openapi.json) — OpenAPI 3.0.3 schema (also served live at `GET /docs`).
+
+---
+
 ## How to Run
 
 ### 1. Prerequisites
