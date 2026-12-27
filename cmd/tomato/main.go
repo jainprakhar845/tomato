@@ -30,6 +30,7 @@ import (
 	"github.com/jainprakhar845/tomato/internal/platform/postgres"
 	"github.com/jainprakhar845/tomato/internal/platform/redis"
 	"github.com/jainprakhar845/tomato/internal/riders"
+	"github.com/jainprakhar845/tomato/internal/support"
 	"github.com/jainprakhar845/tomato/internal/tracking"
 )
 
@@ -231,6 +232,13 @@ func serveWithOptions(ctx context.Context, stdout io.Writer, opts serveOptions) 
 			WithETASpeed(cfg.ETASpeedKmph)
 		router.RegisterRiders(riderSvc)
 		router.RegisterOffers(offerSvc)
+		supportSvc := support.NewService(
+			support.NewStore(pool),
+			support.NewRedisPositionReader(trackingStore),
+		).
+			WithRiderOffline(cfg.RiderOffline).
+			WithClock(clk)
+		router.RegisterSupport(supportSvc)
 		if cfg.EvalEnabled {
 			evalSvc := eval.NewService(eval.NewStore(pool), authn, riderLocations).WithClock(clk)
 			router.RegisterEval(evalSvc)

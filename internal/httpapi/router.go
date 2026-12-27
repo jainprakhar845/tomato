@@ -11,6 +11,7 @@ import (
 	"github.com/jainprakhar845/tomato/internal/orders"
 	"github.com/jainprakhar845/tomato/internal/payments"
 	"github.com/jainprakhar845/tomato/internal/riders"
+	"github.com/jainprakhar845/tomato/internal/support"
 )
 
 // Router dispatches requests by path and method. It is built on net/http's
@@ -110,6 +111,16 @@ func (r *Router) RegisterEval(svc *eval.Service) {
 func (r *Router) RegisterPayments(svc *payments.Service) {
 	h := &paymentsHandler{svc: svc}
 	r.Handle(http.MethodPost, "/api/payments/webhook", http.HandlerFunc(h.webhook))
+}
+
+// RegisterSupport mounts POST /api/support/ask for customers and admin
+// (PLAN §7 #9, T22).
+//
+// OUT-OF-BRIEF: A5, A6 (see docs/ambiguous-not-focused.md).
+func (r *Router) RegisterSupport(svc *support.Service) {
+	h := &supportHandler{svc: svc}
+	r.HandleRole(http.MethodPost, "/api/support/ask", http.HandlerFunc(h.ask),
+		auth.RoleCustomer, auth.RoleAdmin)
 }
 
 func (r *Router) register(method, path string, h http.Handler) {
